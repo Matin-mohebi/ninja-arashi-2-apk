@@ -1,10 +1,27 @@
-name: Build & Release Android APK
+name: Build & Release (Android / Desktop / Web)
 
-# Signed release APK on every push to main (artifact), every v* tag and every
-# published release (attached directly to the GitHub Release).
-# The APK is signed with the keystore stored in repo secrets:
-#   NINJA_KEYSTORE_BASE64 / NINJA_STORE_PASSWORD / NINJA_KEY_ALIAS / NINJA_KEY_PASSWORD
-# versionName/versionCode are auto-synced from package.json (see android/app/build.gradle).
+# One pipeline, four jobs:
+#   apk     -> signed release APK + AAB (keystore from repo secrets:
+#              NINJA_KEYSTORE_BASE64 / NINJA_STORE_PASSWORD /
+#              NINJA_KEY_ALIAS / NINJA_KEY_PASSWORD).
+#              versionName/versionCode auto-sync from package.json
+#              (see android/app/build.gradle).
+#   desktop -> Neutralino bundles: Windows x64, Linux x64,
+#              macOS x64 (Intel) and macOS arm64 (Apple Silicon).
+#   web     -> web zip of dist/ + GitHub Pages deploy (push to main only).
+#   release -> single job that needs apk+desktop+web, downloads every
+#              artifact, writes SHA256SUMS.txt and attaches all assets to
+#              the GitHub Release exactly once (no per-job uploads, so no
+#              duplicate/partial attaches).
+#
+# Triggers:
+#   push to main        -> build artifacts + deploy Pages (no release attach)
+#   push of a v* tag    -> build + attach everything to that tag's release
+#                          (created with generated notes if it doesn't exist)
+#   release published   -> build + attach everything to that release
+#   workflow_dispatch   -> build artifacts; when run on main, also attach
+#                          everything to the latest release (or create
+#                          v<package.json version> if there is none yet)
 
 on:
   push:
@@ -15,7 +32,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ninja-android-${{ github.ref }}
+  group: ninja-release-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -29,7 +46,6 @@ jobs:
       NINJA_STORE_PASSWORD: ${{ secrets.NINJA_STORE_PASSWORD }}
       NINJA_KEY_ALIAS: ${{ secrets.NINJA_KEY_ALIAS }}
       NINJA_KEY_PASSWORD: ${{ secrets.NINJA_KEY_PASSWORD }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -86,54 +102,12 @@ jobs:
           path: out/NINJA-ZEUS-*.a*
           if-no-files-found: error
 
-      - name: Attach APK/AAB to GitHub Release
-        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-        run: |
-          TAG="${{ github.event.release.tag_name }}"
-          if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
-          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name); fi
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --generate-notes --title "NINJA ZEUS $TAG"
-          fi
-          gh release upload "$TAG" out/NINJA-ZEUS-*.apk out/NINJA-ZEUS-*.aab --clobber --repo "$GITHUB_REPOSITORY"
-          echo "APK + signed AAB attached to release $TAG"
-
-  web:
-    # Deploy the web build to GitHub Pages (gh-pages branch) on every push to main
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build web app
-        run: npm run build
-
-      - name: Deploy to GitHub Pages
-        uses: peaceiris/actions-gh-pages@v4
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./dist
-          force_orphan: true
-
   desktop:
-    # Windows + Linux desktop bundles (Neutralino — lightweight WebView2 shell)
+    # Windows + Linux + macOS (Intel & Apple Silicon) desktop bundles
+    # (Neutralino — lightweight native WebView shell, no Electron).
+    # `neu build --release` emits every platform binary in one run, so all
+    # four bundles are built on the Linux runner.
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -160,8 +134,12 @@ jobs:
         run: |
           VERSION=$(node -p "require('./package.json').version")
           cd desktop-dist/NINJA-ZEUS
+          # Keep the execute bit inside the zips for Linux/macOS binaries.
+          chmod +x NINJA-ZEUS-linux_x64 NINJA-ZEUS-mac_x64 NINJA-ZEUS-mac_arm64
           zip -q -r "../../NINJA-ZEUS-v${VERSION}-win-x64.zip" NINJA-ZEUS-win_x64.exe resources.neu
           zip -q -r "../../NINJA-ZEUS-v${VERSION}-linux-x64.zip" NINJA-ZEUS-linux_x64 resources.neu
+          zip -q -r "../../NINJA-ZEUS-v${VERSION}-mac-x64.zip" NINJA-ZEUS-mac_x64 resources.neu
+          zip -q -r "../../NINJA-ZEUS-v${VERSION}-mac-arm64.zip" NINJA-ZEUS-mac_arm64 resources.neu
           cd ../..
           ls -la NINJA-ZEUS-v*-*.zip
           echo "DESKTOP_VERSION=${VERSION}" >> "$GITHUB_ENV"
@@ -170,13 +148,106 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: NINJA-ZEUS-v${{ env.DESKTOP_VERSION }}-desktop
-          path: NINJA-ZEUS-v*-x64.zip
+          path: NINJA-ZEUS-v*-*.zip
           if-no-files-found: error
 
-      - name: Attach desktop bundles to GitHub Release
-        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+  web:
+    # Web zip of dist/ (self-host anywhere) on every run, plus the GitHub
+    # Pages deploy (gh-pages branch) on pushes to main.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Package web zip
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          cd dist
+          zip -q -r "../NINJA-ZEUS-v${VERSION}-web.zip" .
+          cd ..
+          ls -la NINJA-ZEUS-v*-web.zip
+          echo "WEB_VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Upload web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NINJA-ZEUS-v${{ env.WEB_VERSION }}-web
+          path: NINJA-ZEUS-v*-web.zip
+          if-no-files-found: error
+
+      - name: Deploy to GitHub Pages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./dist
+          force_orphan: true
+
+  release:
+    # Single release-attach point: runs only after apk + desktop + web all
+    # succeeded, so a release never gets a partial set of assets.
+    needs: [ apk, desktop, web ]
+    if: >-
+      github.event_name == 'release' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout (for version fallback)
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          ls -la
+          # Sanity check: APK, AAB, win, linux, mac x64, mac arm64, web zip.
+          COUNT=$(ls -1 NINJA-ZEUS-* | wc -l)
+          echo "Found ${COUNT} release assets"
+          if [ "$COUNT" -ne 7 ]; then
+            echo "::error::Expected 7 release assets, found ${COUNT}"
+            exit 1
+          fi
+          sha256sum NINJA-ZEUS-* > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+
+      - name: Attach all assets to GitHub Release
         run: |
           TAG="${{ github.event.release.tag_name }}"
           if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
-          gh release upload "$TAG" NINJA-ZEUS-v*-x64.zip --clobber --repo "$GITHUB_REPOSITORY"
-          echo "Desktop bundles attached to release $TAG"
+          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then
+            # workflow_dispatch on main: attach to the latest release, or
+            # fall back to v<package.json version> if none exists yet.
+            TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+            if [ -z "$TAG" ]; then
+              VERSION=$(node -p "require('./package.json').version")
+              TAG="v${VERSION}"
+            fi
+          fi
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --generate-notes --title "NINJA ZEUS $TAG"
+          fi
+          gh release upload "$TAG" release-assets/NINJA-ZEUS-* release-assets/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+          echo "All assets + SHA256SUMS.txt attached to release $TAG"
