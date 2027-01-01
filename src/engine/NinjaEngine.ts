@@ -7,6 +7,8 @@ import {
   Enemy,
   Trap,
   Rect,
+  Platform,
+  Difficulty,
 } from '../types/game';
 import { sounds } from '../audio/soundManager';
 import { SKINS } from '../utils/skins';
@@ -26,7 +28,21 @@ export interface EngineCallbacks {
   onJump?: () => void;
   onKill?: () => void;
   onDeath?: () => void;
+  /**
+   * Combat combo: fired whenever the combo changes (hit/kill increments it,
+   * taking damage or the 2.5s window expiring resets it to 0). `multiplier`
+   * is the coin-bonus multiplier for milestones (x1, x1.5 at 5, x2 at 10, ...).
+   */
+  onCombo?: (combo: number, multiplier: number) => void;
 }
+
+/** Optional engine construction options (settings screen wires these). */
+export interface EngineOptions {
+  /** Default 'normal' = pre-difficulty behavior exactly. */
+  difficulty?: Difficulty;
+}
+
+export type { Difficulty };
 
 /** Live-applied presentation switches (settings screen mutates this object). */
 export interface VisualSettings {
@@ -53,14 +69,14 @@ interface AmbientPt {
 interface ThemeConfig {
   /** Sky gradient stops (top -> horizon -> bottom). */
   sky: [string, string, string];
-  /** Celestial body: none | moon | bloodMoon | sun */
-  celestial: 'none' | 'moon' | 'bloodMoon' | 'sun';
+  /** Celestial body: none | moon | bloodMoon | sun | emberSun */
+  celestial: 'none' | 'moon' | 'bloodMoon' | 'sun' | 'emberSun';
   /** Far silhouette ridge color (0.2x parallax). */
   ridgeFar: string;
   /** Mid silhouette color (0.4x parallax). */
   ridgeMid: string;
   /** Mid layer shape. */
-  mid: 'bamboo' | 'pillars' | 'pagoda' | 'temple';
+  mid: 'bamboo' | 'pillars' | 'pagoda' | 'temple' | 'volcano' | 'pines';
   /** Platform palette. */
   plat: { fill: string; rim: string; tuft: string | null };
   /** Ambient weather kinds + colors. */
@@ -113,7 +129,50 @@ const THEME_CONFIG: Record<LevelTheme, ThemeConfig> = {
     ambient: [{ kind: 'petal', colors: ['#fbcfe8', '#fda4af', '#fef3c7'] }],
     haze: 'rgba(255, 190, 120, 0.12)',
   },
+  volcano: {
+    sky: ['#160a10', '#3d1220', '#0d0508'],
+    celestial: 'emberSun',
+    ridgeFar: 'rgba(46, 18, 24, 0.9)',
+    ridgeMid: 'rgba(20, 8, 12, 0.97)',
+    mid: 'volcano',
+    plat: { fill: '#141014', rim: '#7c2d12', tuft: null },
+    ambient: [
+      { kind: 'ember', colors: ['#fb923c', '#f97316', '#facc15'] },
+      { kind: 'dust', colors: ['#78716c'] },
+    ],
+    haze: 'rgba(249, 115, 22, 0.13)',
+  },
+  frost: {
+    sky: ['#081426', '#14324e', '#050b16'],
+    celestial: 'moon',
+    ridgeFar: 'rgba(30, 58, 84, 0.75)',
+    ridgeMid: 'rgba(10, 24, 40, 0.96)',
+    mid: 'pines',
+    plat: { fill: '#101820', rim: '#7dd3fc', tuft: '#dbeafe' },
+    ambient: [
+      { kind: 'snow', colors: ['#f8fafc', '#bae6fd', '#e2e8f0'] },
+      { kind: 'dust', colors: ['#93c5fd'] },
+    ],
+    haze: 'rgba(125, 211, 252, 0.10)',
+  },
 };
+
+/** Runtime state for one oscillating platform (authored pos = travel center). */
+interface MovingPlatformState {
+  plat: Platform;
+  baseX: number;
+  baseY: number;
+}
+
+/** Floating combat text (combo milestones). Small capped pool, world-space. */
+interface FloatText {
+  x: number;
+  y: number;
+  life: number;
+  maxLife: number;
+  text: string;
+  color: string;
+}
 
 export class NinjaEngine {
   private canvas: HTMLCanvasElement;
@@ -190,6 +249,28 @@ export class NinjaEngine {
 
   /** Optional checkpoint spawn point (set by the shell when the player died). */
   private spawnOverride: { x: number; y: number } | null = null;
+
+  // --- Difficulty (easy x0.7 / normal x1 / hard x1.35) ---
+  public readonly difficulty: Difficulty;
+  private diffFactor: number;
+
+  // --- Moving platforms ---
+  private movingPlatforms: MovingPlatformState[] = [];
+  private platformTime = 0;
+  /** Platform the player is currently standing on (for carrying), if any. */
+  private standingPlatform: Platform | null = null;
+
+  // --- Combat combo ---
+  private combo = 0;
+  private comboTimer = 0;
+  private floatTexts: FloatText[] = [];
+
+  // --- Jump feel: coyote time + input buffering ---
+  private coyoteTimer = 0;
+  private jumpBufferTimer = 0;
+
+  /** Boss stays dormant until the player comes within detection range (or wounds it). */
+  private bossActive = false;
   /** Pre-bound rAF loop (avoids per-frame closure allocation). */
   private boundLoop: (timestamp: number) => void = () => {};
 
@@ -205,7 +286,8 @@ export class NinjaEngine {
     callbacks: EngineCallbacks,
     bgImgUrl?: string,
     spawnOverride?: { x: number; y: number },
-    visual?: VisualSettings
+    visual?: VisualSettings,
+    options?: EngineOptions
   ) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d')!;
@@ -218,6 +300,13 @@ export class NinjaEngine {
     this.cfg = THEME_CONFIG[this.theme];
     this.skyGrad = null;
     this.spawnOverride = spawnOverride || null;
+    this.difficulty = options?.difficulty || 'normal';
+    this.diffFactor = this.difficulty === 'easy' ? 0.7 : this.difficulty === 'hard' ? 1.35 : 1;
+    // Moving platforms: remember authored positions (travel centers) once;
+    // resetLevel() restores them so restarts replay the same phase.
+    this.movingPlatforms = this.level.platforms
+      .filter((p) => p.move)
+      .map((plat) => ({ plat, baseX: plat.x, baseY: plat.y }));
     // NOTE: bgImgUrl is intentionally no longer loaded — every level renders
     // its themed procedural sky + parallax silhouettes (v1.2.0), which is
     // cheaper and more coherent than the old JPEG backdrop.
@@ -280,8 +369,39 @@ export class NinjaEngine {
 
     this.enemies = JSON.parse(JSON.stringify(this.level.enemies));
     this.traps = JSON.parse(JSON.stringify(this.level.traps));
+    // Difficulty scaling applies to the fresh clones only (never compounds
+    // across resets; factor 1 on normal = authored stats exactly). Enemy
+    // damage funnels through playerTakeDamage, which applies the same factor.
+    if (this.diffFactor !== 1) {
+      for (const e of this.enemies) {
+        e.hp = Math.max(1, Math.round(e.hp * this.diffFactor));
+        e.maxHp = Math.max(1, Math.round(e.maxHp * this.diffFactor));
+        e.detectionRange = Math.round(e.detectionRange * this.diffFactor);
+      }
+      for (const t of this.traps) {
+        if (t.type === 'swinging_blade' && t.speed) t.speed *= this.diffFactor;
+        if (t.type === 'dart_shooter' && t.cooldown) t.cooldown /= this.diffFactor;
+      }
+    }
     this.projectiles = [];
     this.particles = [];
+    this.floatTexts = [];
+    // Moving platforms back to authored centers, phase clock rewound.
+    this.platformTime = 0;
+    this.standingPlatform = null;
+    for (const mp of this.movingPlatforms) {
+      mp.plat.x = mp.baseX;
+      mp.plat.y = mp.baseY;
+    }
+    // Combo / jump-feel / boss state
+    if (this.combo !== 0) {
+      this.combo = 0;
+      this.callbacks.onCombo?.(0, 1);
+    }
+    this.comboTimer = 0;
+    this.coyoteTimer = 0;
+    this.jumpBufferTimer = 0;
+    this.bossActive = false;
     this.camera.x = this.player.x - this.viewW / 2;
     this.camera.y = this.player.y - this.viewH / 2;
     this.levelStartTime = performance.now();
@@ -297,6 +417,10 @@ export class NinjaEngine {
     this.callbacks.onShurikensChange(this.player.shurikens, 1);
     this.callbacks.onDashCooldownChange(1);
     this.callbacks.onDisguiseChange(false, 1);
+    // Any level containing a boss reports its HP up front (not just level 3),
+    // so the shell can show the boss bar whenever onBossHpChange fires.
+    const boss = this.enemies.find((e) => e.type === 'boss_akumu');
+    if (boss) this.callbacks.onBossHpChange?.(boss.hp, boss.maxHp);
   }
 
   public setInput(key: string, pressed: boolean) {
@@ -324,7 +448,15 @@ export class NinjaEngine {
   // Action methods
   public triggerJump() {
     if (this.player.dashing) return;
+    if (!this.tryJump()) {
+      // Input buffering: remember the press briefly so a jump tapped just
+      // before landing still fires on touchdown.
+      this.jumpBufferTimer = 0.12;
+    }
+  }
 
+  /** Attempts a jump now; returns false when no jump is available. */
+  private tryJump(): boolean {
     // Wall jump check
     if (this.player.isWallSliding) {
       this.player.vy = -14.5;
@@ -332,28 +464,48 @@ export class NinjaEngine {
       this.player.facing = (-this.player.wallDir) as 1 | -1;
       this.player.jumpCount = 1;
       this.player.isWallSliding = false;
+      this.coyoteTimer = 0;
       this.createSparks(this.player.x + (this.player.wallDir === 1 ? this.player.w : 0), this.player.y + 20, 8);
       sounds.playJump();
       this.callbacks.onJump?.();
-      return;
+      return true;
     }
 
-    // Normal or double jump
-    if (this.player.isGrounded) {
+    // Ground jump (coyote time forgives running off a ledge a few frames ago)
+    if (this.player.isGrounded || this.coyoteTimer > 0) {
       this.player.vy = -14.2;
       this.player.isGrounded = false;
       this.player.jumpCount = 1;
+      this.coyoteTimer = 0;
+      this.standingPlatform = null;
       sounds.playJump();
       this.callbacks.onJump?.();
       this.createPuff(this.player.x + this.player.w / 2, this.player.y + this.player.h, 6);
-    } else if (this.player.jumpCount === 1) {
+      return true;
+    }
+
+    if (this.player.jumpCount === 1) {
       // Double jump flip
       this.player.vy = -13.2;
       this.player.jumpCount = 2;
       sounds.playJump();
       this.callbacks.onJump?.();
       this.createPuff(this.player.x + this.player.w / 2, this.player.y + this.player.h / 2, 8, '#ffffff');
+      return true;
     }
+
+    if (this.player.jumpCount === 0) {
+      // Walked/fell off a ledge and coyote time already expired: spend the
+      // air jump as the double jump instead of swallowing the input.
+      this.player.vy = -13.2;
+      this.player.jumpCount = 2;
+      sounds.playJump();
+      this.callbacks.onJump?.();
+      this.createPuff(this.player.x + this.player.w / 2, this.player.y + this.player.h / 2, 8, '#ffffff');
+      return true;
+    }
+
+    return false;
   }
 
   public triggerSlash() {
@@ -419,28 +571,10 @@ export class NinjaEngine {
     for (const enemy of this.enemies) {
       if (enemy.state !== 'dead' && this.checkOverlap(slashBox, enemy)) {
         hitAny = true;
-        const damage = this.stats.katanaDamage;
-        enemy.hp -= damage;
-        enemy.state = 'hurt';
         enemy.vx = this.player.facing * 5; // knockback
         enemy.vy = -3;
-        this.createBlood(enemy.x + enemy.w / 2, enemy.y + enemy.h / 2, 14);
-        sounds.playHit();
         this.camera.shake = 5;
-
-        if (enemy.hp <= 0) {
-          enemy.state = 'dead';
-          this.killsCount++;
-          this.registerKill();
-          this.stats.coins += 15;
-          this.callbacks.onCollect(this.stats.coins, this.stats.diamonds, this.scrollsCollected);
-          this.createBlood(enemy.x + enemy.w / 2, enemy.y + enemy.h / 2, 25);
-          sounds.playHit();
-        }
-
-        if (enemy.type === 'boss_akumu' && this.callbacks.onBossHpChange) {
-          this.callbacks.onBossHpChange(Math.max(0, enemy.hp), enemy.maxHp);
-        }
+        this.damageEnemy(enemy, this.stats.katanaDamage, 15);
       }
     }
     if (hitAny) {
@@ -511,17 +645,7 @@ export class NinjaEngine {
 
     for (const enemy of this.enemies) {
       if (enemy.state !== 'dead' && this.checkOverlap(dashBox, enemy)) {
-        enemy.hp -= Math.round(this.stats.katanaDamage * 1.2);
-        enemy.state = 'hurt';
-        this.createBlood(enemy.x + enemy.w / 2, enemy.y + enemy.h / 2, 20);
-        sounds.playHit();
-        if (enemy.hp <= 0) {
-          enemy.state = 'dead';
-          this.killsCount++;
-          this.registerKill();
-          this.stats.coins += 20;
-          this.callbacks.onCollect(this.stats.coins, this.stats.diamonds, this.scrollsCollected);
-        }
+        this.damageEnemy(enemy, Math.round(this.stats.katanaDamage * 1.2), 20);
       }
     }
   }
@@ -560,6 +684,19 @@ export class NinjaEngine {
       this.hitStopTimer -= dt;
       return;
     }
+
+    // 0b. Combo window decay + floating text drift
+    if (this.combo > 0) {
+      this.comboTimer -= dt;
+      if (this.comboTimer <= 0) this.resetCombo();
+    }
+    for (let i = this.floatTexts.length - 1; i >= 0; i--) {
+      const ft = this.floatTexts[i];
+      ft.life -= dt;
+      ft.y -= 42 * dt;
+      if (ft.life <= 0) this.floatTexts.splice(i, 1);
+    }
+    if (this.jumpBufferTimer > 0) this.jumpBufferTimer -= dt;
 
     // 1. Shuriken recharge timer
     if (this.player.shurikens < this.stats.shurikensMax) {
@@ -681,10 +818,26 @@ export class NinjaEngine {
       }
     }
 
+    // 8b. Moving platforms oscillate and carry a standing player
+    this.updateMovingPlatforms(dt);
+
     // 9. Integrate Player Position & Collisions
     this.prevGrounded = this.player.isGrounded;
     this.prevVy = this.player.vy;
     this.movePlayerWithCollisions(dt);
+
+    // Coyote time refresh / decay
+    if (this.player.isGrounded) {
+      this.coyoteTimer = 0.12;
+    } else if (this.coyoteTimer > 0) {
+      this.coyoteTimer -= dt;
+    }
+
+    // Buffered jump: a press just before landing/wall-touch fires now
+    if (this.jumpBufferTimer > 0 && (this.player.isGrounded || this.player.isWallSliding)) {
+      this.jumpBufferTimer = 0;
+      this.tryJump();
+    }
 
     // Landing dust: noticeable impact after a fall
     if (!this.prevGrounded && this.player.isGrounded && this.prevVy > 6.5) {
@@ -734,6 +887,32 @@ export class NinjaEngine {
     }
   }
 
+  /**
+   * Oscillates moving platforms around their authored centers and carries
+   * the player by the platform's frame delta while standing on one. Runs
+   * before player integration so the normal collision pass then re-seats
+   * the player on the (moved) top surface.
+   */
+  private updateMovingPlatforms(dt: number) {
+    if (this.movingPlatforms.length === 0) return;
+    this.platformTime += dt;
+    const p = this.player;
+    for (const mp of this.movingPlatforms) {
+      const move = mp.plat.move!;
+      const offset = Math.sin(this.platformTime * move.speed + (move.phase || 0)) * move.range;
+      const nx = move.axis === 'x' ? mp.baseX + offset : mp.baseX;
+      const ny = move.axis === 'y' ? mp.baseY + offset : mp.baseY;
+      const dx = nx - mp.plat.x;
+      const dy = ny - mp.plat.y;
+      mp.plat.x = nx;
+      mp.plat.y = ny;
+      if (this.standingPlatform === mp.plat && p.isGrounded) {
+        p.x += dx;
+        p.y += dy;
+      }
+    }
+  }
+
   private movePlayerWithCollisions(dt: number) {
     const p = this.player;
     const dx = p.vx * 60 * dt;
@@ -746,12 +925,27 @@ export class NinjaEngine {
     for (const plat of this.level.platforms) {
       if (plat.type === 'bamboo') continue; // bamboo is one-way from top only
       if (this.checkOverlap(p, plat)) {
+        // Standing on top of a moving platform: never treat it as a wall
+        // (the carry step already moved the player with it).
+        if (plat.move && p.y + p.h <= plat.y + 12) continue;
         if (p.vx > 0) {
           p.x = plat.x - p.w;
           wallTouchDir = 1;
         } else if (p.vx < 0) {
           p.x = plat.x + plat.w;
           wallTouchDir = -1;
+        } else if (plat.move) {
+          // A moving platform slid into a stationary player: push out the
+          // short way instead of leaving them embedded.
+          const pushLeft = p.x + p.w - plat.x;
+          const pushRight = plat.x + plat.w - p.x;
+          if (pushLeft < pushRight) {
+            p.x = plat.x - p.w;
+            wallTouchDir = 1;
+          } else {
+            p.x = plat.x + plat.w;
+            wallTouchDir = -1;
+          }
         }
         p.vx = 0;
       }
@@ -767,27 +961,35 @@ export class NinjaEngine {
     }
 
     // Move Y
+    const prevBottom = p.y + p.h;
     p.y += dy;
     p.isGrounded = false;
+    this.standingPlatform = null;
 
     for (const plat of this.level.platforms) {
       if (plat.type === 'bamboo') {
         // One way: only land if falling through top
-        if (p.vy > 0 && p.y + p.h - dy <= plat.y + 10 && this.checkOverlap(p, plat)) {
+        if (p.vy > 0 && prevBottom <= plat.y + 10 && this.checkOverlap(p, plat)) {
           p.y = plat.y - p.h;
           p.vy = 0;
           p.isGrounded = true;
           p.jumpCount = 0;
+          this.standingPlatform = plat;
         }
         continue;
       }
 
       if (this.checkOverlap(p, plat)) {
         if (p.vy > 0) {
+          // Moving platforms only catch the player from above (generous
+          // tolerance covers the platform rising to meet a fall); a lift
+          // descending onto the player's head must not teleport them on top.
+          if (plat.move && prevBottom > plat.y + 16) continue;
           p.y = plat.y - p.h;
           p.vy = 0;
           p.isGrounded = true;
           p.jumpCount = 0;
+          this.standingPlatform = plat;
         } else if (p.vy < 0) {
           p.y = plat.y + plat.h;
           p.vy = 0;
@@ -944,6 +1146,19 @@ export class NinjaEngine {
   }
 
   private updateBossAkumu(boss: Enemy, dt: number, distToPlayer: number) {
+    // Dormant until the player enters detection range (or wounds it from
+    // afar) — keeps the boss from sniping/teleporting across the level
+    // during the approach, in any level that contains one.
+    if (!this.bossActive) {
+      if (distToPlayer < boss.detectionRange && !this.player.disguised) {
+        this.bossActive = true;
+        this.createPuff(boss.x + boss.w / 2, boss.y + boss.h / 2, 30, '#dc2626');
+        sounds.playDeath();
+        this.camera.shake = 8;
+      } else {
+        return;
+      }
+    }
     boss.attackTimer += dt;
     boss.teleportTimer = (boss.teleportTimer || 4.0) - dt;
     boss.direction = this.player.x > boss.x ? 1 : -1;
@@ -959,9 +1174,10 @@ export class NinjaEngine {
     if (boss.teleportTimer <= 0) {
       boss.teleportTimer = boss.bossPhase === 2 ? 3.0 : 4.5;
       this.createPuff(boss.x + boss.w / 2, boss.y + boss.h / 2, 25, '#7f1d1d');
-      // Teleport behind or above player
+      // Teleport behind or above player, clamped to the boss's authored
+      // arena (patrol bounds) rather than any one level's coordinates.
       const targetSide = Math.random() > 0.5 ? 1 : -1;
-      boss.x = Math.max(1800, Math.min(2900, this.player.x + targetSide * 160));
+      boss.x = Math.max(boss.patrolMinX, Math.min(boss.patrolMaxX, this.player.x + targetSide * 160));
       this.createPuff(boss.x + boss.w / 2, boss.y + boss.h / 2, 25, '#7f1d1d');
       sounds.playDash();
       // Slam impact juice
@@ -1043,23 +1259,7 @@ export class NinjaEngine {
       if (p.fromPlayer) {
         for (const enemy of this.enemies) {
           if (enemy.state !== 'dead' && this.pointInRect(p.x, p.y, enemy)) {
-            enemy.hp -= p.damage;
-            enemy.state = 'hurt';
-            this.createBlood(p.x, p.y, 12);
-            sounds.playHit();
-
-            if (enemy.hp <= 0) {
-              enemy.state = 'dead';
-              this.killsCount++;
-              this.registerKill();
-              this.stats.coins += 15;
-              this.callbacks.onCollect(this.stats.coins, this.stats.diamonds, this.scrollsCollected);
-            }
-
-            if (enemy.type === 'boss_akumu' && this.callbacks.onBossHpChange) {
-              this.callbacks.onBossHpChange(Math.max(0, enemy.hp), enemy.maxHp);
-            }
-
+            this.damageEnemy(enemy, p.damage, 15, p.x, p.y);
             this.projectiles.splice(i, 1);
             break;
           }
@@ -1145,9 +1345,18 @@ export class NinjaEngine {
   }
 
   public playerTakeDamage(amount: number) {
-    if (this.player.invulnerableTimer > 0 || this.player.dashing || this.player.disguised) return;
+    // Lethal falls (amount >= 999) always land — otherwise spike invulnerability
+    // would let the player fall past the void check and die seconds late.
+    const lethal = amount >= 999;
+    if (!lethal && (this.player.invulnerableTimer > 0 || this.player.dashing || this.player.disguised)) return;
 
+    // Difficulty scales damage taken (easy x0.7 / hard x1.35); hp may become
+    // fractional, which the heart HUD renders as a partially-lost heart.
+    if (!lethal && this.diffFactor !== 1) {
+      amount = Math.round(amount * this.diffFactor * 100) / 100;
+    }
     this.stats.hp -= amount;
+    this.resetCombo();
     this.player.invulnerableTimer = 1.0;
     this.camera.shake = 7;
     this.createBlood(this.player.x + this.player.w / 2, this.player.y + this.player.h / 2, 20);
@@ -1163,6 +1372,67 @@ export class NinjaEngine {
   private registerKill() {
     this.hitStopTimer = 0.07;
     this.callbacks.onKill?.();
+  }
+
+  /**
+   * Single funnel for player-inflicted enemy damage (slash / dash /
+   * shuriken / deflected arrows): combo, kill rewards, boss HP reporting.
+   */
+  private damageEnemy(enemy: Enemy, damage: number, coinReward: number, hitX?: number, hitY?: number) {
+    const cx = hitX ?? enemy.x + enemy.w / 2;
+    const cy = hitY ?? enemy.y + enemy.h / 2;
+    enemy.hp -= damage;
+    enemy.state = 'hurt';
+    this.createBlood(cx, cy, 14);
+    sounds.playHit();
+    this.registerComboHit(enemy.x + enemy.w / 2, enemy.y);
+
+    if (enemy.type === 'boss_akumu') {
+      this.bossActive = true; // wounding the boss wakes it from anywhere
+      this.callbacks.onBossHpChange?.(Math.max(0, enemy.hp), enemy.maxHp);
+    }
+
+    if (enemy.hp <= 0) {
+      enemy.state = 'dead';
+      this.killsCount++;
+      this.registerKill();
+      this.stats.coins += coinReward;
+      this.callbacks.onCollect(this.stats.coins, this.stats.diamonds, this.scrollsCollected);
+      this.createBlood(enemy.x + enemy.w / 2, enemy.y + enemy.h / 2, 25);
+      sounds.playHit();
+    }
+  }
+
+  private comboMultiplier(): number {
+    return 1 + Math.floor(this.combo / 5) * 0.5;
+  }
+
+  /** Each landed hit/kill extends the combo; every 5th pays bonus coins. */
+  private registerComboHit(x: number, y: number) {
+    this.combo++;
+    this.comboTimer = 2.5;
+    const multiplier = this.comboMultiplier();
+    this.callbacks.onCombo?.(this.combo, multiplier);
+    if (this.combo % 5 === 0) {
+      const bonus = Math.round(10 * multiplier);
+      this.stats.coins += bonus;
+      this.callbacks.onCollect(this.stats.coins, this.stats.diamonds, this.scrollsCollected);
+      this.addFloatText(x, y - 18, `${this.combo} COMBO +${bonus}`, '#facc15');
+      this.createSparks(x, y, 12, '#facc15');
+      sounds.playCoin();
+    }
+  }
+
+  private resetCombo() {
+    if (this.combo === 0) return;
+    this.combo = 0;
+    this.comboTimer = 0;
+    this.callbacks.onCombo?.(0, 1);
+  }
+
+  private addFloatText(x: number, y: number, text: string, color: string) {
+    if (this.floatTexts.length >= 8) this.floatTexts.shift();
+    this.floatTexts.push({ x, y, life: 1.1, maxLife: 1.1, text, color });
   }
 
   private triggerVictory() {
@@ -1367,7 +1637,14 @@ export class NinjaEngine {
         vx: dir * (0.8 + Math.random() * 2.2),
         vy: -(0.3 + Math.random() * 1.1),
         size: 2.5 + Math.random() * 4,
-        color: this.theme === 'dawn' ? '#d8b489' : '#5b5b57',
+        color:
+          this.theme === 'dawn'
+            ? '#d8b489'
+            : this.theme === 'frost'
+              ? '#dbeafe'
+              : this.theme === 'volcano'
+                ? '#78716c'
+                : '#5b5b57',
         alpha: 0.6,
         life: 0.3 + Math.random() * 0.25,
         maxLife: 0.55,
@@ -1461,6 +1738,9 @@ export class NinjaEngine {
     // 11. Themed ambient weather (fireflies / snow / embers / petals)
     this.renderAmbient(ctx);
 
+    // 12. Floating combat text (combo milestones)
+    this.renderFloatTexts(ctx);
+
     ctx.restore();
   }
 
@@ -1504,6 +1784,19 @@ export class NinjaEngine {
       ctx.fillStyle = g;
       ctx.beginPath();
       ctx.arc(mx, my, 80, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (cfg.celestial === 'emberSun') {
+      // Low smoldering disc over the caldera rim
+      const sx = w * 0.68 - cam.x * 0.04;
+      const sy = h * 0.58;
+      const g = ctx.createRadialGradient(sx, sy, 10, sx, sy, 150);
+      g.addColorStop(0, '#ffedd5');
+      g.addColorStop(0.22, '#fb923c');
+      g.addColorStop(0.55, 'rgba(220, 60, 30, 0.45)');
+      g.addColorStop(1, 'rgba(180, 40, 20, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 150, 0, Math.PI * 2);
       ctx.fill();
     } else if (cfg.celestial === 'sun') {
       // Rising dawn sun on the horizon
@@ -1615,6 +1908,65 @@ export class NinjaEngine {
         ctx.closePath();
         ctx.fill();
       }
+    } else if (cfg.mid === 'volcano') {
+      // Smoldering cones with glowing lava seams
+      const spacing = 340;
+      const start = -((offset % spacing) + spacing) % spacing - spacing;
+      for (let sx = start; sx < w + spacing; sx += spacing) {
+        const wx = sx + offset;
+        const coneH = 170 + ((Math.sin(wx * 0.009) + 1) / 2) * 110;
+        const top = groundY - coneH;
+        ctx.fillStyle = cfg.ridgeMid;
+        ctx.beginPath();
+        ctx.moveTo(sx - 30, groundY);
+        ctx.lineTo(sx + 95, top);
+        ctx.lineTo(sx + 125, top);
+        ctx.lineTo(sx + 250, groundY);
+        ctx.closePath();
+        ctx.fill();
+        // Lava seams down the flanks + crater glow
+        ctx.strokeStyle = 'rgba(249, 115, 22, 0.55)';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(sx + 108, top + 4);
+        ctx.lineTo(sx + 88, top + coneH * 0.45);
+        ctx.lineTo(sx + 104, top + coneH * 0.8);
+        ctx.moveTo(sx + 114, top + 4);
+        ctx.lineTo(sx + 140, top + coneH * 0.5);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(251, 146, 60, 0.8)';
+        ctx.fillRect(sx + 97, top - 2, 26, 4);
+      }
+    } else if (cfg.mid === 'pines') {
+      // Snow-laden pines under the moon
+      const spacing = 150;
+      const start = -((offset % spacing) + spacing) % spacing - spacing;
+      for (let sx = start; sx < w + spacing; sx += spacing) {
+        const wx = sx + offset;
+        const treeH = 140 + ((Math.sin(wx * 0.017) + 1) / 2) * 110;
+        const top = groundY - treeH;
+        ctx.fillStyle = cfg.ridgeMid;
+        ctx.fillRect(sx + 28, groundY - 26, 7, 26); // trunk
+        // Tiered triangular canopy
+        for (let tier = 0; tier < 3; tier++) {
+          const ty = top + tier * (treeH * 0.26);
+          const halfW = 16 + tier * 13;
+          ctx.beginPath();
+          ctx.moveTo(sx + 31 - halfW, ty + treeH * 0.34);
+          ctx.lineTo(sx + 31, ty);
+          ctx.lineTo(sx + 31 + halfW, ty + treeH * 0.34);
+          ctx.closePath();
+          ctx.fill();
+        }
+        // Snow cap glint
+        ctx.fillStyle = 'rgba(219, 234, 254, 0.5)';
+        ctx.beginPath();
+        ctx.moveTo(sx + 23, top + 16);
+        ctx.lineTo(sx + 31, top);
+        ctx.lineTo(sx + 39, top + 16);
+        ctx.closePath();
+        ctx.fill();
+      }
     } else {
       // Dawn temple: sandstone colonnade + torii finials
       ctx.fillStyle = cfg.ridgeMid;
@@ -1633,6 +1985,10 @@ export class NinjaEngine {
   private renderPlatforms(ctx: CanvasRenderingContext2D) {
     const style = this.cfg.plat;
     for (const plat of this.level.platforms) {
+      if (plat.move) {
+        this.renderMovingPlatform(ctx, plat);
+        continue;
+      }
       if (plat.type === 'bamboo') {
         // Bamboo platform (slender wooden bridge with rope ties)
         ctx.fillStyle = this.theme === 'dawn' ? '#5a4632' : '#1e1b18';
@@ -1678,6 +2034,86 @@ export class NinjaEngine {
       }
     }
 
+    this.renderSecretWalls(ctx);
+  }
+
+  /** Rune-carved ferry/lift slab: travel guide, hanging chains, glowing sigils. */
+  private renderMovingPlatform(ctx: CanvasRenderingContext2D, plat: Platform) {
+    const move = plat.move!;
+    const accent = this.theme === 'frost' ? '#7dd3fc' : this.theme === 'volcano' ? '#fb923c' : '#facc15';
+    const cx = plat.x + plat.w / 2;
+    const cy = plat.y + plat.h / 2;
+
+    // Faint dotted travel path between the oscillation extremes
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = 0.22;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 8]);
+    ctx.beginPath();
+    if (move.axis === 'x') {
+      // Recover travel center from current offset
+      const off = Math.sin(this.platformTime * move.speed + (move.phase || 0)) * move.range;
+      ctx.moveTo(cx - off - move.range, cy);
+      ctx.lineTo(cx - off + move.range, cy);
+    } else {
+      const off = Math.sin(this.platformTime * move.speed + (move.phase || 0)) * move.range;
+      ctx.moveTo(cx, cy - off - move.range);
+      ctx.lineTo(cx, cy - off + move.range);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+
+    // Chains rising from both ends (ferries hang, lifts are hoisted)
+    ctx.strokeStyle = '#52525b';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(plat.x + 8, plat.y);
+    ctx.lineTo(plat.x + 8, plat.y - 72);
+    ctx.moveTo(plat.x + plat.w - 8, plat.y);
+    ctx.lineTo(plat.x + plat.w - 8, plat.y - 72);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Stone slab with accent rim
+    ctx.fillStyle = '#1c1917';
+    ctx.fillRect(plat.x, plat.y, plat.w, plat.h);
+    ctx.fillStyle = accent;
+    ctx.fillRect(plat.x, plat.y, plat.w, 3);
+
+    // Pulsing rune sigils along the face
+    const pulse = 0.55 + 0.45 * Math.sin(performance.now() * 0.006 + plat.x * 0.05);
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = accent;
+    for (let rx = plat.x + 16; rx < plat.x + plat.w - 8; rx += 26) {
+      ctx.beginPath();
+      ctx.moveTo(rx, plat.y + 7);
+      ctx.lineTo(rx + 4, plat.y + plat.h / 2 + 3);
+      ctx.lineTo(rx, plat.y + plat.h - 3);
+      ctx.lineTo(rx - 4, plat.y + plat.h / 2 + 3);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private renderFloatTexts(ctx: CanvasRenderingContext2D) {
+    if (this.floatTexts.length === 0) return;
+    ctx.save();
+    ctx.font = 'bold 17px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    for (const ft of this.floatTexts) {
+      ctx.globalAlpha = Math.max(0, ft.life / ft.maxLife);
+      ctx.fillStyle = ft.color;
+      ctx.shadowColor = ft.color;
+      ctx.shadowBlur = 8;
+      ctx.fillText(ft.text, ft.x, ft.y);
+    }
+    ctx.restore();
+  }
+
+  private renderSecretWalls(ctx: CanvasRenderingContext2D) {
     // Secret Walls (show slight crack fissures until broken)
     for (const sw of this.level.secretWalls) {
       if (!sw.broken) {

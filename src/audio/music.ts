@@ -26,6 +26,26 @@ export type MusicTrack =
   | 'victory'
   | 'gameover';
 
+/**
+ * Level -> soundtrack. Levels 5-8 reuse existing tracks (no new audio
+ * files): volcano caldera rides the citadel track, the frost pass the
+ * calm dawn track, the ember deep the dungeon track, and the final
+ * boss throne the boss track.
+ */
+export function trackForLevel(levelId: number): MusicTrack {
+  switch (levelId) {
+    case 1: return 'level1';
+    case 2: return 'level2';
+    case 3: return 'level3';
+    case 4: return 'level4';
+    case 5: return 'level3'; // volcano
+    case 6: return 'level4'; // frost
+    case 7: return 'level2'; // volcano deep
+    case 8: return 'boss'; // frost throne, final boss
+    default: return 'level1';
+  }
+}
+
 const CACHE_MAX = 3;
 const CROSSFADE_S = 0.8;
 

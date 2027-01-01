@@ -23,20 +23,30 @@
  */
 
 import * as THREE from 'three';
+import { mulberry32, zeusDailySeed } from '../utils/daily';
+import { recordZeusRun, RewardEvent, ZeusProgress } from '../utils/zeusProgress';
+import { GamepadPoller } from '../utils/gamepad';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+export type PowerupKind = 'magnet' | 'shield' | 'double';
 
 export interface ZeusHud {
   score: number;
   gems: number;
   health: number;
+  /** Remaining seconds per active power-up (0 = inactive). */
+  powerups: Record<PowerupKind, number>;
+  daily: boolean;
 }
 
 export interface ZeusGameCallbacks {
   onHud: (hud: ZeusHud) => void;
   onGameOver: (score: number, gems: number, best: number) => void;
   onBest: (best: number) => void;
+  /** One-time mission/daily coin rewards earned by the finished run. */
+  onRewards?: (rewards: RewardEvent[], progress: ZeusProgress) => void;
 }
 
 const BEST_KEY = 'ninja_zeus_best_v1';
@@ -135,6 +145,10 @@ interface ZeusGem extends THREE.Mesh {
   };
 }
 
+interface ZeusPowerup extends THREE.Mesh {
+  userData: { kind: PowerupKind; collected: boolean; baseY: number; bobOffset: number };
+}
+
 interface ZeusPlatform extends THREE.Mesh {
   userData: { kind: 'normal' | 'ice' | 'breakable'; width: number; broken: boolean };
 }
@@ -183,6 +197,7 @@ export class ZeusGame {
   private edges: THREE.Mesh[] = [];
   private obstacles: ZeusObstacle[] = [];
   private gems: ZeusGem[] = [];
+  private powerups: ZeusPowerup[] = [];
   private gemBursts: { pts: THREE.Points; vels: THREE.Vector3[]; life: number }[] = [];
   private lastSegCenter = 0;
   private lastSegX = 0;
@@ -197,7 +212,21 @@ export class ZeusGame {
     targetLane: 0,
     animTime: 0,
     invincible: 0,
+    sliding: 0,
   };
+
+  // power-up timers (seconds remaining) + per-run counters
+  private power = { magnet: 0, shield: 0, double: 0 };
+  private runPowerups = 0;
+  private daily = false;
+  private rng: (() => number) | null = null;
+  private pad = new GamepadPoller();
+  private hudTimer = 0;
+
+  /** Gameplay randomness: seeded in daily mode, Math.random otherwise. */
+  private rand(): number {
+    return this.rng ? this.rng() : Math.random();
+  }
 
   private state = {
     running: false,
@@ -215,7 +244,7 @@ export class ZeusGame {
   private keyDownHandler = (e: KeyboardEvent) => this.onKeyDown(e, true);
   private keyUpHandler = (e: KeyboardEvent) => this.onKeyDown(e, false);
   private pointerHandler: (e: PointerEvent) => void;
-  private gesture = { id: -1, x0: 0, t0: 0, swiped: false };
+  private gesture = { id: -1, x0: 0, y0: 0, t0: 0, swiped: false };
 
   constructor(container: HTMLElement, cb: ZeusGameCallbacks, muted: boolean) {
     this.container = container;
@@ -527,7 +556,7 @@ export class ZeusGame {
 
   private makeObstacle(z: number, lane: number): void {
     const kinds: ZeusObstacle['userData']['kind'][] = ['spike', 'block', 'blade'];
-    const kind = kinds[Math.floor(Math.random() * kinds.length)];
+    const kind = kinds[Math.floor(this.rand() * kinds.length)];
     let mesh: THREE.Mesh;
     let height = 1.5;
     let halfWidth = 0.5;
@@ -573,54 +602,80 @@ export class ZeusGame {
     gem.userData = {
       collected: false,
       rotSpeed: 2,
-      bobSpeed: 3 + Math.random(),
-      bobOffset: Math.random() * Math.PI * 2,
+      bobSpeed: 3 + this.rand(),
+      bobOffset: this.rand() * Math.PI * 2,
       baseY: y,
     };
     this.scene.add(mesh);
     this.gems.push(gem);
   }
 
+  private makePowerup(z: number, lane: number): void {
+    const kinds: PowerupKind[] = ['magnet', 'shield', 'double'];
+    const kind = kinds[Math.floor(this.rand() * kinds.length)];
+    const color = kind === 'magnet' ? 0xff4d8d : kind === 'shield' ? 0x38bdf8 : 0xfbbf24;
+    const geo = kind === 'magnet'
+      ? new THREE.TorusGeometry(0.42, 0.16, 10, 24)
+      : kind === 'shield'
+        ? new THREE.IcosahedronGeometry(0.5, 0)
+        : new THREE.ConeGeometry(0.45, 0.9, 6);
+    const mesh = new THREE.Mesh(
+      geo,
+      new THREE.MeshStandardMaterial({ color, roughness: 0.15, metalness: 0.6, emissive: color, emissiveIntensity: 0.9 }),
+    );
+    mesh.position.set(lane * LANE_WIDTH, 1.6, z);
+    const pu = mesh as unknown as ZeusPowerup;
+    pu.userData = { kind, collected: false, baseY: 1.6, bobOffset: this.rand() * Math.PI * 2 };
+    this.scene.add(mesh);
+    this.powerups.push(pu);
+  }
+
   /** One 22-unit corridor segment. Guarantees >=1 free lane for obstacles. */
   private generateSegment(centerZ: number, safe: boolean): void {
     const kinds: ZeusPlatform['userData']['kind'][] = ['normal', 'normal', 'normal', 'ice', 'breakable'];
-    const kind = kinds[Math.floor(Math.random() * kinds.length)];
-    const width = 7 + Math.random() * 5; // 7..12
+    const kind = kinds[Math.floor(this.rand() * kinds.length)];
+    const width = 7 + this.rand() * 5; // 7..12
     // FIX: keep consecutive platforms reachable (prototype scattered x freely)
-    const x = Math.max(-4, Math.min(4, this.lastSegX + (Math.random() - 0.5) * 5));
+    const x = Math.max(-4, Math.min(4, this.lastSegX + (this.rand() - 0.5) * 5));
     this.lastSegX = x;
     this.makePlatform(centerZ, width, kind, x);
 
     if (safe) {
       // intro segments: gems only
       for (let i = 0; i < 2; i++) {
-        if (Math.random() < 0.7) {
-          const lane = LANES[Math.floor(Math.random() * 3)];
-          this.makeGem(centerZ + (Math.random() - 0.5) * 10, lane, 1.5 + Math.random() * 1.5);
+        if (this.rand() < 0.7) {
+          const lane = LANES[Math.floor(this.rand() * 3)];
+          this.makeGem(centerZ + (this.rand() - 0.5) * 10, lane, 1.5 + this.rand() * 1.5);
         }
       }
       return;
     }
 
     // obstacles: at most 2 of 3 lanes → always a free lane
-    const order = [...LANES].sort(() => Math.random() - 0.5);
-    const nObs = Math.random() < 0.75 ? 1 + Math.floor(Math.random() * 2) : 0;
+    const order = [...LANES].sort(() => this.rand() - 0.5);
+    const nObs = this.rand() < 0.75 ? 1 + Math.floor(this.rand() * 2) : 0;
     for (let i = 0; i < nObs; i++) {
       const lane = order[i];
-      const z = centerZ + (Math.random() - 0.5) * (SEGMENT_LEN * 0.6);
+      const z = centerZ + (this.rand() - 0.5) * (SEGMENT_LEN * 0.6);
       this.makeObstacle(z, lane);
     }
 
+    // occasional power-up pickup (magnet / shield / 2x score)
+    if (this.rand() < 0.22) {
+      const lane = LANES[Math.floor(this.rand() * 3)];
+      this.makePowerup(centerZ + (this.rand() - 0.5) * (SEGMENT_LEN * 0.6), lane);
+    }
+
     // gems
-    const nGems = 2 + Math.floor(Math.random() * 2);
+    const nGems = 2 + Math.floor(this.rand() * 2);
     for (let i = 0; i < nGems; i++) {
-      const lane = LANES[Math.floor(Math.random() * 3)];
-      this.makeGem(centerZ + (Math.random() - 0.5) * (SEGMENT_LEN * 0.7), lane, 1.5 + Math.random() * 2);
+      const lane = LANES[Math.floor(this.rand() * 3)];
+      this.makeGem(centerZ + (this.rand() - 0.5) * (SEGMENT_LEN * 0.7), lane, 1.5 + this.rand() * 2);
     }
   }
 
   private resetWorld() {
-    for (const arr of [this.platforms, this.obstacles, this.gems] as THREE.Mesh[][]) {
+    for (const arr of [this.platforms, this.obstacles, this.gems, this.powerups] as THREE.Mesh[][]) {
       for (const m of arr) {
         this.scene.remove(m);
         m.geometry.dispose();
@@ -644,8 +699,13 @@ export class ZeusGame {
 
   // ================= public API =================
 
-  startRun() {
+  startRun(opts: { daily?: boolean } = {}) {
     this.audio.resume();
+    this.daily = !!opts.daily;
+    this.rng = this.daily ? mulberry32(zeusDailySeed()) : null;
+    this.power = { magnet: 0, shield: 0, double: 0 };
+    this.runPowerups = 0;
+    this.pad.reset();
     this.state = {
       running: true,
       over: false,
@@ -662,6 +722,7 @@ export class ZeusGame {
     this.player.targetLane = 0;
     this.player.animTime = 0;
     this.player.invincible = 0;
+    this.player.sliding = 0;
     this.hudDirty = true;
     this.resetWorld();
   }
@@ -717,6 +778,8 @@ export class ZeusGame {
     else if (c === 'Space' || c === 'ArrowUp' || c === 'KeyW') {
       // FIX: the prototype lost its `||` operators here
       if (down) this.tryJump();
+    } else if (c === 'ArrowDown' || c === 'KeyS') {
+      if (down) this.trySlide();
     }
   }
 
@@ -724,6 +787,12 @@ export class ZeusGame {
     if (!this.state.running || this.state.over) return;
     if (dir === 0) return;
     this.player.targetLane = Math.max(-1, Math.min(1, this.player.targetLane + dir));
+  }
+
+  private trySlide() {
+    if (!this.state.running || this.state.over) return;
+    if (this.player.onGround) this.player.sliding = 0.65;
+    else this.player.vel.y = Math.min(this.player.vel.y, -18); // slam down
   }
 
   private tryJump() {
@@ -738,13 +807,17 @@ export class ZeusGame {
   /** Pointer pipeline: swipe left/right changes lane, quick tap jumps. */
   private onPointer(e: PointerEvent) {
     if (e.type === 'pointerdown') {
-      this.gesture = { id: e.pointerId, x0: e.clientX, t0: performance.now(), swiped: false };
+      this.gesture = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t0: performance.now(), swiped: false };
       return;
     }
     if (e.type === 'pointermove' && e.pointerId === this.gesture.id && !this.gesture.swiped) {
       const dx = e.clientX - this.gesture.x0;
-      if (Math.abs(dx) > 28) {
+      const dy = e.clientY - this.gesture.y0;
+      if (Math.abs(dx) > 28 && Math.abs(dx) >= Math.abs(dy)) {
         this.moveLane(dx > 0 ? 1 : -1);
+        this.gesture.swiped = true;
+      } else if (Math.abs(dy) > 28) {
+        if (dy > 0) this.trySlide(); else this.tryJump();
         this.gesture.swiped = true;
       }
       return;
@@ -817,12 +890,25 @@ export class ZeusGame {
 
   private updateGame(dt: number, now: number) {
     const st = this.state;
+    // gamepad: dpad/stick lane, A jump, down/B slide
+    const pad = this.pad.poll();
+    if (pad.connected) {
+      if (pad.pressed.left) this.moveLane(-1);
+      if (pad.pressed.right) this.moveLane(1);
+      if (pad.pressed.jump || pad.pressed.up) this.tryJump();
+      if (pad.pressed.down || pad.pressed.attack) this.trySlide();
+    }
+    // power-up timers
+    for (const k of ['magnet', 'shield', 'double'] as PowerupKind[]) {
+      if (this.power[k] > 0) this.power[k] = Math.max(0, this.power[k] - dt);
+    }
+    if (this.player.sliding > 0) this.player.sliding = Math.max(0, this.player.sliding - dt);
     st.runTime += dt;
     st.speed = Math.min(MAX_SPEED, BASE_SPEED + st.runTime * 0.35);
 
     const dz = st.speed * dt;
     this.player.pos.z -= dz;
-    st.score += Math.max(1, Math.floor(dz * 10));
+    st.score += Math.max(1, Math.floor(dz * 10)) * (this.power.double > 0 ? 2 : 1);
 
     // smooth lane transition
     const targetX = this.player.targetLane * LANE_WIDTH;
@@ -864,6 +950,15 @@ export class ZeusGame {
     }
 
     this.playerGroup.position.copy(this.player.pos);
+    this.playerGroup.scale.y = this.player.sliding > 0 ? 0.55 : 1;
+    // shield bubble tint on the aura ring
+    if (this.ninja.aura) {
+      (this.ninja.aura.material as THREE.MeshBasicMaterial).color.setHex(
+        this.power.shield > 0 ? 0x38bdf8 : 0x00ffff,
+      );
+      const sc = this.power.shield > 0 ? 1.6 : 1;
+      this.ninja.aura.scale.set(sc, sc, sc);
+    }
 
     this.player.animTime += dt * (st.speed / 8);
     this.animateNinja(this.player.animTime, this.player.onGround, this.player.vel.y, now);
@@ -878,8 +973,22 @@ export class ZeusGame {
     for (const gem of this.gems) {
       if (gem.userData.collected) continue;
       gem.rotation.y += gem.userData.rotSpeed * dt;
-      gem.position.y = gem.userData.baseY + Math.sin(now * gem.userData.bobSpeed + gem.userData.bobOffset) * 0.25;
+      const dist = this.player.pos.distanceTo(gem.position);
+      if (this.power.magnet > 0 && dist < 7 && dist > 0.01) {
+        // magnet: pull gems toward the runner
+        gem.position.lerp(this.player.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), Math.min(1, dt * 6));
+        gem.userData.baseY = gem.position.y;
+      } else {
+        gem.position.y = gem.userData.baseY + Math.sin(now * gem.userData.bobSpeed + gem.userData.bobOffset) * 0.25;
+      }
       if (this.player.pos.distanceTo(gem.position) < 1.25) this.collectGem(gem);
+    }
+
+    for (const pu of this.powerups) {
+      if (pu.userData.collected) continue;
+      pu.rotation.y += dt * 3;
+      pu.position.y = pu.userData.baseY + Math.sin(now * 3 + pu.userData.bobOffset) * 0.25;
+      if (this.player.pos.distanceTo(pu.position) < 1.4) this.collectPowerup(pu);
     }
 
     // streaming cleanup + generation
@@ -888,6 +997,7 @@ export class ZeusGame {
     this.cleanup(this.edges as unknown as (ZeusPlatform | ZeusObstacle | ZeusGem)[], cutoff);
     this.cleanup(this.obstacles, cutoff);
     this.cleanup(this.gems, cutoff);
+    this.cleanup(this.powerups as unknown as (ZeusPlatform | ZeusObstacle | ZeusGem)[], cutoff);
     while (this.lastSegCenter > this.player.pos.z - AHEAD_SEGS * SEGMENT_LEN) {
       this.generateSegment(this.lastSegCenter, false);
       this.lastSegCenter -= SEGMENT_LEN;
@@ -901,10 +1011,26 @@ export class ZeusGame {
     this.mainLight.position.z = this.player.pos.z + 20;
     this.mainLight.target.position.set(this.player.pos.x, 0, this.player.pos.z - 10);
 
-    if (this.hudDirty) {
+    this.hudTimer += dt;
+    if (this.hudDirty || this.hudTimer >= 0.1) {
       this.hudDirty = false;
-      this.cb.onHud({ score: st.score, gems: st.gems, health: st.health });
+      this.hudTimer = 0;
+      this.emitHud();
     }
+  }
+
+  private emitHud() {
+    this.cb.onHud({
+      score: this.state.score,
+      gems: this.state.gems,
+      health: Math.max(0, this.state.health),
+      powerups: {
+        magnet: Math.ceil(this.power.magnet),
+        shield: Math.ceil(this.power.shield),
+        double: Math.ceil(this.power.double),
+      },
+      daily: this.daily,
+    });
   }
 
   private animateNinja(t: number, grounded: boolean, velY: number, now: number) {
@@ -942,6 +1068,7 @@ export class ZeusGame {
 
   private checkObstacle(obs: ZeusObstacle) {
     if (this.player.invincible > 0) return;
+    if (this.player.sliding > 0 && obs.userData.kind === 'blade') return; // slide under blades
     const dx = Math.abs(this.player.pos.x - obs.position.x);
     const dz = Math.abs(this.player.pos.z - obs.position.z);
     const dy = Math.abs(this.player.pos.y - obs.position.y);
@@ -953,7 +1080,7 @@ export class ZeusGame {
   private collectGem(gem: ZeusGem) {
     gem.userData.collected = true;
     this.state.gems += 1;
-    this.state.score += 50;
+    this.state.score += this.power.double > 0 ? 100 : 50;
     this.hudDirty = true;
     this.audio.gem();
     this.spawnBurst(gem.position.clone());
@@ -962,7 +1089,29 @@ export class ZeusGame {
     (gem.material as THREE.Material).dispose();
   }
 
+  private collectPowerup(pu: ZeusPowerup) {
+    pu.userData.collected = true;
+    const kind = pu.userData.kind;
+    this.power[kind] = kind === 'magnet' ? 8 : kind === 'double' ? 10 : 12;
+    this.runPowerups += 1;
+    this.hudDirty = true;
+    this.audio.gem();
+    this.spawnBurst(pu.position.clone(), kind === 'magnet' ? 0xff4d8d : kind === 'shield' ? 0x38bdf8 : 0xfbbf24);
+    this.scene.remove(pu);
+    pu.geometry.dispose();
+    (pu.material as THREE.Material).dispose();
+  }
+
   private takeDamage() {
+    if (this.power.shield > 0) {
+      // shield absorbs one hit
+      this.power.shield = 0;
+      this.player.invincible = 1.5;
+      this.hudDirty = true;
+      this.audio.hit();
+      this.spawnBurst(this.player.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), 0x38bdf8);
+      return;
+    }
     this.state.health -= 1;
     this.player.invincible = 1.5;
     this.hudDirty = true;
@@ -980,11 +1129,18 @@ export class ZeusGame {
       saveBest(this.best);
       this.cb.onBest(this.best);
     }
+    const { progress, rewards } = recordZeusRun({
+      score: this.state.score,
+      gems: this.state.gems,
+      powerups: this.runPowerups,
+      daily: this.daily,
+    });
+    if (rewards.length > 0) this.cb.onRewards?.(rewards, progress);
     this.cb.onGameOver(this.state.score, this.state.gems, this.best);
-    this.cb.onHud({ score: this.state.score, gems: this.state.gems, health: Math.max(0, this.state.health) });
+    this.emitHud();
   }
 
-  private spawnBurst(pos: THREE.Vector3) {
+  private spawnBurst(pos: THREE.Vector3, color = 0x00ffff) {
     const count = 12;
     const geo = new THREE.BufferGeometry();
     const positions = new Float32Array(count * 3);
@@ -997,7 +1153,7 @@ export class ZeusGame {
     }
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     const mat = new THREE.PointsMaterial({
-      color: 0x00ffff,
+      color,
       size: 0.3,
       transparent: true,
       opacity: 1,

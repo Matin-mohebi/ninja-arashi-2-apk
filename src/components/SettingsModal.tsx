@@ -1,6 +1,6 @@
 import React from 'react';
-import { X, Music, Volume2, Vibrate, Leaf, Globe, Settings as SettingsGlyph } from 'lucide-react';
-import { Language } from '../types/game';
+import { X, Music, Volume2, Vibrate, Leaf, Globe, Gauge, Settings as SettingsGlyph } from 'lucide-react';
+import { Language, Difficulty } from '../types/game';
 import { getTranslation } from '../utils/translations';
 import { S } from '../utils/format';
 
@@ -10,6 +10,7 @@ export interface GameSettings {
   shake: boolean;
   reducedParticles: boolean;
   lang: Language;
+  difficulty: Difficulty;
 }
 
 export const SETTINGS_KEY = 'ninja_arashi_2_settings_v1';
@@ -20,6 +21,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   shake: true,
   reducedParticles: false,
   lang: 'fa',
+  difficulty: 'normal',
 };
 
 /** Merge-safe read (unknown/old payloads fall back to defaults). */
@@ -28,7 +30,9 @@ export function loadSettings(): GameSettings {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
       const p = JSON.parse(raw) as Partial<GameSettings>;
-      return { ...DEFAULT_SETTINGS, ...p };
+      const merged = { ...DEFAULT_SETTINGS, ...p };
+      if (!['easy', 'normal', 'hard'].includes(merged.difficulty)) merged.difficulty = 'normal';
+      return merged;
     }
   } catch {
     /* ignore */
@@ -111,6 +115,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, lang, on
             offText={trans.off}
             onChange={(v) => onChange({ reducedParticles: v })}
           />
+
+          {/* Difficulty */}
+          <div className="space-y-2">
+            <div className="flex items-start gap-2.5">
+              <Gauge className="w-4 h-4 text-orange-400 mt-0.5" />
+              <span>
+                <span className="block text-sm font-medium text-zinc-200">{trans.difficulty}</span>
+                <span className="block text-[11px] text-zinc-500 mt-0.5">{trans.difficultyDesc}</span>
+              </span>
+            </div>
+            <div className="flex items-center rounded-lg bg-zinc-900 border border-zinc-800 p-0.5">
+              {(['easy', 'normal', 'hard'] as Difficulty[]).map((d) => (
+                <button
+                  key={d}
+                  onClick={() => onChange({ difficulty: d })}
+                  className={`flex-1 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                    settings.difficulty === d ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {d === 'easy' ? trans.diffEasy : d === 'hard' ? trans.diffHard : trans.diffNormal}
+                </button>
+              ))}
+            </div>
+          </div>
 
           {/* Language */}
           <div className="flex items-center justify-between gap-3">

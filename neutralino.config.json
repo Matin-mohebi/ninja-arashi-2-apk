@@ -1,6 +1,6 @@
 {
   "applicationId": "ir.matin.ninja",
-  "version": "1.4.0",
+  "version": "2.0.0",
   "defaultMode": "window",
   "port": 0,
   "documentRoot": "/dist/",

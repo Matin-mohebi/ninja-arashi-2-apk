@@ -1,4 +1,52 @@
-import { LevelData } from '../types/game';
+import { Collectible, Enemy, EnemyType, LevelData } from '../types/game';
+
+// --- Factories for levels 5-8 (same shapes as the hand-written levels 1-4) ---
+const FOE_DEFAULTS: Record<EnemyType, { w: number; h: number; cd: number; det: number }> = {
+  guard: { w: 36, h: 55, cd: 1.3, det: 210 },
+  archer: { w: 36, h: 55, cd: 2.0, det: 380 },
+  spearman: { w: 36, h: 55, cd: 1.5, det: 230 },
+  hound: { w: 48, h: 40, cd: 1.0, det: 260 },
+  boss_akumu: { w: 55, h: 80, cd: 1.5, det: 650 },
+};
+
+/** Enemy standing on `surfaceY` (platform top), patrolling [minX, maxX]. */
+function foe(
+  id: string,
+  type: EnemyType,
+  x: number,
+  surfaceY: number,
+  patrolMinX: number,
+  patrolMaxX: number,
+  hp: number,
+  direction: 1 | -1 = -1
+): Enemy {
+  const d = FOE_DEFAULTS[type];
+  return {
+    id,
+    type,
+    x,
+    y: surfaceY - d.h + 5,
+    vx: 0,
+    vy: 0,
+    w: d.w,
+    h: d.h,
+    hp,
+    maxHp: hp,
+    direction,
+    patrolMinX,
+    patrolMaxX,
+    state: 'patrol',
+    attackTimer: 0,
+    attackCooldown: d.cd,
+    detectionRange: d.det,
+    isGrounded: true,
+    ...(type === 'boss_akumu' ? { bossPhase: 1, teleportTimer: 4.0 } : {}),
+  };
+}
+
+function loot(id: string, type: Collectible['type'], x: number, y: number): Collectible {
+  return { id, type, x, y, collected: false };
+}
 
 export const LEVELS: LevelData[] = [
   // LEVEL 1: The Whispering Bamboo Forest
@@ -811,5 +859,318 @@ export const LEVELS: LevelData[] = [
       // Sandstone slab hiding the final scroll shrine
       { id: 'swall4_1', x: 3000, y: 590, w: 30, h: 150, hp: 25, broken: false },
     ],
+  },
+
+  // LEVEL 5: The Ashen Caldera (volcano) — introduces moving platforms:
+  // a horizontal ferry over a lava-spike chasm, then a vertical lift.
+  {
+    id: 5,
+    titleFa: 'دهانهٔ خاکسترین',
+    titleEn: 'The Ashen Caldera',
+    subtitleFa: 'فصل پنجم: راه گدازه',
+    subtitleEn: 'Act V: Path of Embers',
+    theme: 'volcano',
+    worldWidth: 3800,
+    worldHeight: 900,
+    spawnPoint: { x: 100, y: 650 },
+    exitPortal: { x: 3680, y: 640, w: 70, h: 100 },
+    platforms: [
+      { x: 0, y: 740, w: 560, h: 160, type: 'solid' },
+      { x: 300, y: 600, w: 140, h: 22, type: 'bamboo' },
+      // spike gap 560-720
+      { x: 720, y: 740, w: 760, h: 160, type: 'solid' },
+      { x: 840, y: 590, w: 160, h: 22, type: 'bamboo' },
+      { x: 1060, y: 470, w: 160, h: 22, type: 'bamboo' }, // archer perch + scroll 1
+      // Ferry over the chasm 1480-1900 (travels x 1410 <-> 1710)
+      { x: 1560, y: 640, w: 130, h: 22, type: 'solid', move: { axis: 'x', range: 150, speed: 0.9, phase: -1 } },
+      { x: 1900, y: 740, w: 700, h: 160, type: 'solid' },
+      { x: 2540, y: 640, w: 40, h: 100, type: 'solid' }, // dart pillar
+      // Lift over the pit 2600-3060 (travels y 460 <-> 740), ledge at the top
+      { x: 2680, y: 600, w: 120, h: 22, type: 'solid', move: { axis: 'y', range: 140, speed: 1.0, phase: 1 } },
+      { x: 2860, y: 470, w: 200, h: 22, type: 'bamboo' }, // scroll 2
+      { x: 3060, y: 740, w: 740, h: 160, type: 'solid' },
+      // Secret alcove: break the wall or double-jump over the slab
+      { x: 3250, y: 560, w: 260, h: 25, type: 'solid' },
+      { x: 3350, y: 430, w: 160, h: 22, type: 'bamboo' }, // archer perch + diamond
+    ],
+    traps: [
+      { id: 'sp5_1', type: 'spikes', x: 560, y: 770, w: 160, h: 40 },
+      { id: 'sp5_2', type: 'spikes', x: 1480, y: 770, w: 420, h: 40 },
+      { id: 'sp5_3', type: 'spikes', x: 2600, y: 770, w: 460, h: 40 },
+      { id: 'sw5_1', type: 'swinging_blade', x: 1150, y: 475, w: 55, h: 55, anchorX: 1150, anchorY: 475, length: 200, angle: 0, speed: 2.6 },
+      { id: 'sw5_2', type: 'swinging_blade', x: 3580, y: 475, w: 55, h: 55, anchorX: 3580, anchorY: 475, length: 200, angle: 0.5, speed: 2.9 },
+      { id: 'dt5_1', type: 'dart_shooter', x: 2508, y: 665, w: 30, h: 30, direction: 'left', cooldown: 2.2, timer: 1.0 },
+    ],
+    enemies: [
+      foe('e5_1', 'guard', 420, 740, 180, 520, 35),
+      foe('e5_2', 'hound', 980, 740, 760, 1400, 24, 1),
+      foe('e5_3', 'archer', 1130, 470, 1070, 1200, 28),
+      foe('e5_4', 'spearman', 2250, 740, 1980, 2480, 42),
+      foe('e5_5', 'archer', 3420, 430, 3360, 3490, 30),
+      foe('e5_6', 'guard', 3560, 740, 3480, 3640, 40),
+    ],
+    collectibles: [
+      loot('c5_1', 'coin', 200, 700),
+      loot('c5_2', 'coin', 370, 555),
+      loot('c5_3', 'coin', 920, 545),
+      loot('c5_4', 'coin', 1700, 585), // over the ferry path
+      loot('c5_5', 'coin', 2150, 700),
+      loot('c5_6', 'coin', 2740, 400), // top of the lift ride
+      loot('c5_7', 'coin', 2900, 425),
+      loot('c5_8', 'coin', 3400, 385),
+      loot('c5_9', 'coin', 3600, 700),
+      loot('sc5_1', 'scroll', 1140, 425),
+      loot('sc5_2', 'scroll', 2960, 420),
+      loot('sc5_3', 'scroll', 3400, 690), // secret alcove
+      loot('d5_1', 'diamond', 3470, 385),
+      loot('hp5_1', 'health_potion', 2050, 700),
+      loot('hp5_2', 'health_potion', 3180, 700),
+    ],
+    checkpoints: [
+      { id: 'chk5_1', x: 1960, y: 690, activated: false },
+      { id: 'chk5_2', x: 3120, y: 690, activated: false },
+    ],
+    secretWalls: [{ id: 'swall5_1', x: 3250, y: 585, w: 30, h: 155, hp: 30, broken: false }],
+  },
+
+  // LEVEL 6: The Moonlit Frost Pass (frost) — wall-jump shaft to an ice
+  // bridge, ferry chasm, secret shrine under a snow slab.
+  {
+    id: 6,
+    titleFa: 'گذرگاه برف مهتاب',
+    titleEn: 'The Moonlit Frost Pass',
+    subtitleFa: 'فصل ششم: زمستان خاموش',
+    subtitleEn: 'Act VI: The Silent Winter',
+    theme: 'frost',
+    worldWidth: 4000,
+    worldHeight: 900,
+    spawnPoint: { x: 100, y: 650 },
+    exitPortal: { x: 3880, y: 640, w: 70, h: 100 },
+    platforms: [
+      { x: 0, y: 740, w: 620, h: 160, type: 'solid' },
+      { x: 260, y: 600, w: 140, h: 22, type: 'bamboo' },
+      { x: 460, y: 480, w: 140, h: 22, type: 'bamboo' }, // scroll 1
+      // spike gap 620-780
+      { x: 780, y: 740, w: 520, h: 160, type: 'solid' },
+      { x: 900, y: 600, w: 150, h: 22, type: 'bamboo' },
+      // Wall-jump shaft: slip under the left wall (bottom 640), climb between
+      // the walls, exit over the right wall onto the ice bridge.
+      { x: 1180, y: 420, w: 40, h: 220, type: 'solid' },
+      { x: 1310, y: 420, w: 40, h: 320, type: 'solid' },
+      { x: 1350, y: 420, w: 300, h: 22, type: 'bamboo' }, // ice bridge, archer + scroll 2
+      { x: 1750, y: 740, w: 650, h: 160, type: 'solid' },
+      { x: 1900, y: 590, w: 150, h: 22, type: 'bamboo' },
+      // Ferry over the chasm 2400-2900 (travels x 2350 <-> 2690)
+      { x: 2520, y: 620, w: 130, h: 22, type: 'solid', move: { axis: 'x', range: 170, speed: 1.05, phase: -1 } },
+      { x: 2900, y: 740, w: 1100, h: 160, type: 'solid' },
+      // Secret shrine under the snow slab
+      { x: 3200, y: 560, w: 280, h: 25, type: 'solid' },
+      { x: 3550, y: 520, w: 160, h: 22, type: 'bamboo' }, // archer perch
+      { x: 3740, y: 400, w: 140, h: 22, type: 'bamboo' }, // diamond
+    ],
+    traps: [
+      { id: 'sp6_1', type: 'spikes', x: 620, y: 770, w: 160, h: 40 },
+      { id: 'sp6_2', type: 'spikes', x: 1350, y: 770, w: 400, h: 40 }, // under the ice bridge
+      { id: 'sp6_3', type: 'spikes', x: 2400, y: 770, w: 500, h: 40 },
+      { id: 'sw6_1', type: 'swinging_blade', x: 1980, y: 475, w: 55, h: 55, anchorX: 1980, anchorY: 475, length: 190, angle: 0.4, speed: 2.8 },
+      { id: 'sw6_2', type: 'swinging_blade', x: 3680, y: 475, w: 55, h: 55, anchorX: 3680, anchorY: 475, length: 190, angle: -0.3, speed: 2.9 },
+      // Dart shooter set into the shaft's right wall, firing across the climb
+      { id: 'dt6_1', type: 'dart_shooter', x: 1278, y: 520, w: 30, h: 30, direction: 'left', cooldown: 2.4, timer: 0.8 },
+    ],
+    enemies: [
+      foe('e6_1', 'guard', 430, 740, 200, 580, 38),
+      foe('e6_2', 'hound', 1000, 740, 820, 1150, 26, 1),
+      foe('e6_3', 'archer', 1500, 420, 1380, 1610, 32),
+      foe('e6_4', 'spearman', 2050, 740, 1850, 2250, 45),
+      foe('e6_5', 'guard', 2300, 740, 2150, 2370, 40),
+      foe('e6_6', 'hound', 3120, 740, 2950, 3180, 28, 1),
+      foe('e6_7', 'archer', 3620, 520, 3560, 3690, 32),
+      foe('e6_8', 'guard', 3780, 740, 3720, 3840, 44),
+    ],
+    collectibles: [
+      loot('c6_1', 'coin', 180, 700),
+      loot('c6_2', 'coin', 330, 555),
+      loot('c6_3', 'coin', 975, 555),
+      loot('c6_4', 'coin', 1450, 375),
+      loot('c6_5', 'coin', 1975, 545),
+      loot('c6_6', 'coin', 2200, 700),
+      loot('c6_7', 'coin', 2650, 565), // over the ferry path
+      loot('c6_8', 'coin', 3050, 700),
+      loot('c6_9', 'coin', 3440, 700), // secret shrine
+      loot('c6_10', 'coin', 3630, 475),
+      loot('sc6_1', 'scroll', 530, 435),
+      loot('sc6_2', 'scroll', 1600, 375),
+      loot('sc6_3', 'scroll', 3360, 690), // secret shrine
+      loot('d6_1', 'diamond', 3810, 355),
+      loot('hp6_1', 'health_potion', 1880, 700),
+      loot('hp6_2', 'health_potion', 3520, 700),
+    ],
+    checkpoints: [
+      { id: 'chk6_1', x: 1820, y: 690, activated: false },
+      { id: 'chk6_2', x: 2980, y: 690, activated: false },
+    ],
+    secretWalls: [{ id: 'swall6_1', x: 3200, y: 585, w: 30, h: 155, hp: 30, broken: false }],
+  },
+
+  // LEVEL 7: Heart of the Ember Deep (volcano) — twin ferries with a mid
+  // island, faster traps, lift to an archer ledge.
+  {
+    id: 7,
+    titleFa: 'قلب ژرفای گدازه',
+    titleEn: 'Heart of the Ember Deep',
+    subtitleFa: 'فصل هفتم: آتش زیر خاکستر',
+    subtitleEn: 'Act VII: Fire Beneath Ash',
+    theme: 'volcano',
+    worldWidth: 4200,
+    worldHeight: 900,
+    spawnPoint: { x: 100, y: 650 },
+    exitPortal: { x: 4080, y: 640, w: 70, h: 100 },
+    platforms: [
+      { x: 0, y: 740, w: 540, h: 160, type: 'solid' },
+      { x: 280, y: 600, w: 140, h: 22, type: 'bamboo' },
+      // spike gap 540-720
+      { x: 720, y: 740, w: 780, h: 160, type: 'solid' },
+      { x: 860, y: 590, w: 150, h: 22, type: 'bamboo' },
+      { x: 1080, y: 470, w: 160, h: 22, type: 'bamboo' }, // archer perch + scroll 1
+      { x: 1420, y: 640, w: 40, h: 100, type: 'solid' }, // dart pillar
+      // Twin ferries over the chasm 1500-2380 with a mid island (scroll 2)
+      { x: 1580, y: 640, w: 120, h: 22, type: 'solid', move: { axis: 'x', range: 140, speed: 1.2, phase: -1 } },
+      { x: 1880, y: 560, w: 110, h: 22, type: 'solid' },
+      { x: 2050, y: 640, w: 120, h: 22, type: 'solid', move: { axis: 'x', range: 140, speed: 1.3, phase: 2 } },
+      { x: 2380, y: 740, w: 720, h: 160, type: 'solid' },
+      { x: 2580, y: 580, w: 150, h: 22, type: 'bamboo' },
+      { x: 2820, y: 460, w: 160, h: 22, type: 'bamboo' }, // diamond
+      { x: 3030, y: 640, w: 40, h: 100, type: 'solid' }, // dart pillar
+      // Lift over the pit 3100-3600 (travels y 460 <-> 760) to the archer ledge
+      { x: 3180, y: 610, w: 120, h: 22, type: 'solid', move: { axis: 'y', range: 150, speed: 1.15, phase: 1 } },
+      { x: 3380, y: 470, w: 220, h: 22, type: 'bamboo' },
+      { x: 3600, y: 740, w: 600, h: 160, type: 'solid' },
+      // Secret alcove before the portal guard
+      { x: 3780, y: 560, w: 240, h: 25, type: 'solid' },
+    ],
+    traps: [
+      { id: 'sp7_1', type: 'spikes', x: 540, y: 770, w: 180, h: 40 },
+      { id: 'sp7_2', type: 'spikes', x: 1500, y: 770, w: 880, h: 40 },
+      { id: 'sp7_3', type: 'spikes', x: 3100, y: 770, w: 500, h: 40 },
+      { id: 'sw7_1', type: 'swinging_blade', x: 1280, y: 475, w: 55, h: 55, anchorX: 1280, anchorY: 475, length: 190, angle: 0.2, speed: 3.0 },
+      { id: 'sw7_2', type: 'swinging_blade', x: 2750, y: 475, w: 55, h: 55, anchorX: 2750, anchorY: 475, length: 200, angle: -0.5, speed: 3.2 },
+      { id: 'dt7_1', type: 'dart_shooter', x: 1388, y: 665, w: 30, h: 30, direction: 'left', cooldown: 2.0, timer: 0.6 },
+      { id: 'dt7_2', type: 'dart_shooter', x: 2998, y: 665, w: 30, h: 30, direction: 'left', cooldown: 1.9, timer: 1.1 },
+    ],
+    enemies: [
+      foe('e7_1', 'guard', 400, 740, 180, 500, 42),
+      foe('e7_2', 'hound', 950, 740, 760, 1150, 28, 1),
+      foe('e7_3', 'archer', 1130, 470, 1090, 1210, 34),
+      foe('e7_4', 'spearman', 1300, 740, 1180, 1400, 48),
+      foe('e7_5', 'guard', 2650, 740, 2500, 2850, 46),
+      foe('e7_6', 'hound', 2920, 740, 2820, 3000, 30, 1),
+      foe('e7_7', 'archer', 3480, 470, 3400, 3570, 36),
+      foe('e7_8', 'spearman', 4020, 740, 3980, 4060, 52),
+    ],
+    collectibles: [
+      loot('c7_1', 'coin', 200, 700),
+      loot('c7_2', 'coin', 350, 555),
+      loot('c7_3', 'coin', 935, 545),
+      loot('c7_4', 'coin', 1650, 585), // ferry A path
+      loot('c7_5', 'coin', 1900, 515), // mid island
+      loot('c7_6', 'coin', 2120, 585), // ferry B path
+      loot('c7_7', 'coin', 2655, 535),
+      loot('c7_8', 'coin', 2860, 415),
+      loot('c7_9', 'coin', 3490, 425),
+      loot('c7_10', 'coin', 3980, 700), // secret alcove
+      loot('sc7_1', 'scroll', 1160, 425),
+      loot('sc7_2', 'scroll', 1960, 515), // mid island
+      loot('sc7_3', 'scroll', 3920, 690), // secret alcove
+      loot('d7_1', 'diamond', 2920, 415),
+      loot('hp7_1', 'health_potion', 2520, 700),
+      loot('hp7_2', 'health_potion', 3720, 700),
+    ],
+    checkpoints: [
+      { id: 'chk7_1', x: 2450, y: 690, activated: false },
+      { id: 'chk7_2', x: 3660, y: 690, activated: false },
+    ],
+    secretWalls: [{ id: 'swall7_1', x: 3780, y: 585, w: 30, h: 155, hp: 35, broken: false }],
+  },
+
+  // LEVEL 8: Throne of the Frozen Moon (frost) — gauntlet into the boss
+  // arena; Akumu returns with 340 HP. Engine boss logic is level-agnostic.
+  {
+    id: 8,
+    titleFa: 'تخت ماه یخ‌زده',
+    titleEn: 'Throne of the Frozen Moon',
+    subtitleFa: 'فصل هشتم: نبرد پایانی',
+    subtitleEn: 'Act VIII: The Final Battle',
+    theme: 'frost',
+    worldWidth: 4400,
+    worldHeight: 900,
+    spawnPoint: { x: 100, y: 650 },
+    exitPortal: { x: 4250, y: 640, w: 70, h: 100 },
+    platforms: [
+      { x: 0, y: 740, w: 600, h: 160, type: 'solid' },
+      { x: 300, y: 600, w: 140, h: 22, type: 'bamboo' },
+      // spike gap 600-780
+      { x: 780, y: 740, w: 820, h: 160, type: 'solid' },
+      { x: 900, y: 590, w: 150, h: 22, type: 'bamboo' },
+      { x: 1120, y: 470, w: 160, h: 22, type: 'bamboo' }, // archer perch + scroll 1
+      // Ferry over the chasm 1600-2050 (travels x 1530 <-> 1830)
+      { x: 1680, y: 630, w: 130, h: 22, type: 'solid', move: { axis: 'x', range: 150, speed: 1.25, phase: -1 } },
+      { x: 2050, y: 740, w: 700, h: 160, type: 'solid' },
+      // Secret shrine (scroll 2)
+      { x: 2350, y: 560, w: 260, h: 25, type: 'solid' },
+      { x: 2520, y: 430, w: 160, h: 22, type: 'bamboo' }, // diamond
+      { x: 2700, y: 640, w: 40, h: 100, type: 'solid' }, // dart pillar
+      // spike gap 2750-2950, then the boss arena
+      { x: 2950, y: 740, w: 1450, h: 160, type: 'solid' },
+      // Arena gate wall — bottom at 560 leaves a walk-in passage (as level 3)
+      { x: 2940, y: 300, w: 30, h: 260, type: 'solid' },
+      // Arena combat ledges
+      { x: 3200, y: 580, w: 180, h: 22, type: 'bamboo' },
+      { x: 3520, y: 460, w: 240, h: 24, type: 'solid' }, // scroll 3 over the arena
+      { x: 3880, y: 580, w: 180, h: 22, type: 'bamboo' }, // health ledge
+    ],
+    traps: [
+      { id: 'sp8_1', type: 'spikes', x: 600, y: 770, w: 180, h: 40 },
+      { id: 'sp8_2', type: 'spikes', x: 1600, y: 770, w: 450, h: 40 },
+      { id: 'sp8_3', type: 'spikes', x: 2750, y: 770, w: 200, h: 40 },
+      { id: 'sw8_1', type: 'swinging_blade', x: 1350, y: 475, w: 55, h: 55, anchorX: 1350, anchorY: 475, length: 200, angle: 0.3, speed: 3.1 },
+      // Arena pendulum sweeping the ledge route
+      { id: 'sw8_2', type: 'swinging_blade', x: 3400, y: 300, w: 55, h: 55, anchorX: 3400, anchorY: 300, length: 180, angle: -0.4, speed: 2.8 },
+      { id: 'dt8_1', type: 'dart_shooter', x: 2668, y: 665, w: 30, h: 30, direction: 'left', cooldown: 1.9, timer: 0.9 },
+    ],
+    enemies: [
+      foe('e8_1', 'spearman', 420, 740, 220, 560, 50),
+      foe('e8_2', 'guard', 1000, 740, 820, 1180, 46),
+      foe('e8_3', 'hound', 1380, 740, 1220, 1550, 32, 1),
+      foe('e8_4', 'archer', 1170, 470, 1130, 1250, 36),
+      foe('e8_5', 'spearman', 2250, 740, 2140, 2320, 54),
+      foe('e8_6', 'hound', 2650, 740, 2620, 2680, 34, 1),
+      // AKUMU RETURNS — arena bounds double as the teleport clamp
+      foe('boss_akumu_final', 'boss_akumu', 3650, 740, 3100, 4150, 340),
+    ],
+    collectibles: [
+      loot('c8_1', 'coin', 180, 700),
+      loot('c8_2', 'coin', 370, 555),
+      loot('c8_3', 'coin', 975, 545),
+      loot('c8_4', 'coin', 1500, 700),
+      loot('c8_5', 'coin', 1750, 575), // ferry path
+      loot('c8_6', 'coin', 2430, 700), // secret shrine
+      loot('c8_7', 'coin', 2560, 385),
+      loot('c8_8', 'coin', 3150, 700),
+      loot('c8_9', 'coin', 3290, 535),
+      loot('c8_10', 'coin', 3580, 415),
+      loot('c8_11', 'coin', 3920, 535),
+      loot('c8_12', 'coin', 4100, 700),
+      loot('sc8_1', 'scroll', 1200, 425),
+      loot('sc8_2', 'scroll', 2500, 690), // secret shrine
+      loot('sc8_3', 'scroll', 3640, 415), // over the boss arena
+      loot('d8_1', 'diamond', 2620, 385),
+      loot('hp8_1', 'health_potion', 2180, 700),
+      loot('hp8_2', 'health_potion', 3970, 535), // arena health ledge
+    ],
+    checkpoints: [
+      { id: 'chk8_1', x: 2120, y: 690, activated: false },
+      { id: 'chk8_2', x: 3020, y: 690, activated: false }, // arena entrance
+    ],
+    secretWalls: [{ id: 'swall8_1', x: 2350, y: 585, w: 30, h: 155, hp: 35, broken: false }],
   },
 ];

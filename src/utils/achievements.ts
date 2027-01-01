@@ -20,6 +20,12 @@ export interface MetaProgress {
   /** Scrolls ever picked up (lifetime). */
   lifetimeScrolls: number;
   totalKills: number;
+  /** Best combat combo ever reached (v2). */
+  bestCombo: number;
+  /** Zeus runner missions completed (v2). */
+  runnerMissions: number;
+  /** Daily challenges completed, either mode (v2). */
+  dailyChallenges: number;
   /** Unlocked achievement ids. */
   achievements: string[];
 }
@@ -34,6 +40,9 @@ export const DEFAULT_META: MetaProgress = {
   playtime: 0,
   lifetimeScrolls: 0,
   totalKills: 0,
+  bestCombo: 0,
+  runnerMissions: 0,
+  dailyChallenges: 0,
   achievements: [],
 };
 
@@ -74,12 +83,18 @@ export type AchievementId =
   | 'slayer'
   | 'wealthy'
   | 'phoenix'
-  | 'master';
+  | 'master'
+  | 'volcano'
+  | 'frost_throne'
+  | 'combo10'
+  | 'all_eight'
+  | 'runner_mission'
+  | 'daily_challenge';
 
 export interface AchievementDef {
   id: AchievementId;
   /** lucide-react icon key mapped in the UI components. */
-  icon: 'trophy' | 'sparkles' | 'zap' | 'coins' | 'bird' | 'scroll' | 'swords' | 'gem' | 'heart' | 'crown';
+  icon: 'trophy' | 'sparkles' | 'zap' | 'coins' | 'bird' | 'scroll' | 'swords' | 'gem' | 'heart' | 'crown' | 'flame' | 'snow' | 'link' | 'star' | 'target' | 'calendar';
 }
 
 export const ACHIEVEMENTS: AchievementDef[] = [
@@ -93,6 +108,12 @@ export const ACHIEVEMENTS: AchievementDef[] = [
   { id: 'wealthy', icon: 'gem' },
   { id: 'phoenix', icon: 'heart' },
   { id: 'master', icon: 'crown' },
+  { id: 'volcano', icon: 'flame' },
+  { id: 'frost_throne', icon: 'snow' },
+  { id: 'combo10', icon: 'link' },
+  { id: 'all_eight', icon: 'star' },
+  { id: 'runner_mission', icon: 'target' },
+  { id: 'daily_challenge', icon: 'calendar' },
 ];
 
 /** Optional per-evaluation context (e.g. info about the run that just ended). */
@@ -114,6 +135,12 @@ const CONDITIONS: Record<AchievementId, Condition> = {
   wealthy: (_m, s) => s.coins >= 300,
   phoenix: (m) => m.totalDeaths >= 10,
   master: (_m, s) => [1, 2, 3, 4].every((id) => s.levelsCompleted.includes(id)),
+  volcano: (_m, s) => s.levelsCompleted.includes(5),
+  frost_throne: (_m, s) => s.levelsCompleted.includes(8),
+  combo10: (m) => (m.bestCombo || 0) >= 10,
+  all_eight: (_m, s) => [1, 2, 3, 4, 5, 6, 7, 8].every((id) => s.levelsCompleted.includes(id)),
+  runner_mission: (m) => (m.runnerMissions || 0) >= 1,
+  daily_challenge: (m) => (m.dailyChallenges || 0) >= 1,
 };
 
 /**
