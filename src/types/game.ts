@@ -44,10 +44,25 @@ export interface Rect {
   h: number;
 }
 
+/**
+ * Oscillation spec for a moving platform. The platform's authored x/y is the
+ * CENTER of its travel; it sweeps +/- `range` px along `axis` following
+ * sin(time * speed + phase). `speed` is radians/second (~0.8 gentle lift,
+ * ~1.3 brisk ferry); `phase` (radians) staggers paired platforms.
+ */
+export interface PlatformMove {
+  axis: 'x' | 'y';
+  range: number;
+  speed: number;
+  phase?: number;
+}
+
 export interface Platform extends Rect {
   type: 'solid' | 'one_way' | 'breakable' | 'bamboo';
   health?: number;
   secretReveal?: boolean;
+  /** When present the engine oscillates this platform and carries a standing player. */
+  move?: PlatformMove;
 }
 
 export interface Trap {
@@ -138,7 +153,13 @@ export interface SecretWall {
 }
 
 /** Visual theme driving sky gradient, parallax silhouettes and weather. */
-export type LevelTheme = 'bamboo' | 'dungeon' | 'citadel' | 'dawn';
+export type LevelTheme = 'bamboo' | 'dungeon' | 'citadel' | 'dawn' | 'volcano' | 'frost';
+
+/**
+ * Difficulty preset. The engine scales enemy HP/detection, trap speed and
+ * damage taken by the player (easy x0.7, normal x1, hard x1.35).
+ */
+export type Difficulty = 'easy' | 'normal' | 'hard';
 
 export interface LevelData {
   id: number;

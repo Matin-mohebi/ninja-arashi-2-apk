@@ -17,6 +17,12 @@ import {
   Lock,
   Check,
   Timer,
+  Flame,
+  Snowflake,
+  Link2,
+  Star,
+  Target,
+  CalendarDays,
 } from 'lucide-react';
 import { Language, LevelData, PlayerStats } from '../types/game';
 import { getTranslation } from '../utils/translations';
@@ -42,6 +48,12 @@ const ACH_ICONS: Record<AchievementId, React.ReactNode> = {
   wealthy: <Gem className="w-5 h-5" />,
   phoenix: <Heart className="w-5 h-5" />,
   master: <Crown className="w-5 h-5" />,
+  volcano: <Flame className="w-5 h-5" />,
+  frost_throne: <Snowflake className="w-5 h-5" />,
+  combo10: <Link2 className="w-5 h-5" />,
+  all_eight: <Star className="w-5 h-5" />,
+  runner_mission: <Target className="w-5 h-5" />,
+  daily_challenge: <CalendarDays className="w-5 h-5" />,
 };
 
 /** Stats & achievements screen (v1.2.0) — Persian digits via S.d. */

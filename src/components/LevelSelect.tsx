@@ -60,7 +60,7 @@ export const LevelSelect: React.FC<LevelSelectProps> = ({
       </div>
 
       {/* Level Cards Grid */}
-      <div className="relative z-10 max-w-5xl mx-auto w-full my-auto py-8 grid grid-cols-1 md:grid-cols-3 gap-6">
+      <div className="relative z-10 max-w-5xl mx-auto w-full my-auto py-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
         {levels.map((lvl) => {
           const isUnlocked = lvl.id === 1 || stats.levelsCompleted.includes(lvl.id - 1);
           const starsEarned = stats.levelStars[lvl.id] || 0;
@@ -105,7 +105,7 @@ export const LevelSelect: React.FC<LevelSelectProps> = ({
                     <Scroll className="w-3.5 h-3.5 text-cyan-400" />
                     <span>3 {isRtl ? 'طومار کهن' : 'Scrolls'}</span>
                   </div>
-                  {lvl.id === 3 && (
+                  {lvl.enemies.some((e) => e.type === 'boss_akumu') && (
                     <span className="text-rose-400 font-semibold">
                       {isRtl ? 'نبرد باس آکومو' : 'Boss: Akumu'}
                     </span>

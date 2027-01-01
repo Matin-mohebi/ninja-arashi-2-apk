@@ -4,6 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <link rel="icon" type="image/png" href="./favicon.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="./icon.png" />
     <title>NINJA ZEUS — Shadow of Olympus</title>
     <meta name="description" content="NINJA ZEUS: a dark silhouette ninja action platformer plus an endless 3D runner — Zeus Mode. Katana combat, shurikens, shadow dash, boss battles and the wrath of Olympus." />
     <meta property="og:title" content="NINJA ZEUS" />
@@ -18,5 +20,19 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      // PWA service worker: web (http/https) only — never inside
+      // Capacitor (capacitor://) or Neutralino (file/custom scheme).
+      if (
+        'serviceWorker' in navigator &&
+        (location.protocol === 'http:' || location.protocol === 'https:') &&
+        !window.Capacitor &&
+        !window.NL_VERSION
+      ) {
+        window.addEventListener('load', function () {
+          navigator.serviceWorker.register('./sw.js').catch(function () {});
+        });
+      }
+    </script>
   </body>
 </html>

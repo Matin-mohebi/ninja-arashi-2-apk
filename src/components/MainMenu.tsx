@@ -12,11 +12,17 @@ import {
   Coins,
   Sparkles,
   Zap,
+  Download,
+  CalendarDays,
+  Share,
 } from 'lucide-react';
 import { Language, PlayerStats } from '../types/game';
 import { getTranslation } from '../utils/translations';
 import { S } from '../utils/format';
 import { sounds } from '../audio/soundManager';
+import { useInstallPrompt } from '../utils/pwa';
+import { platformerDaily, loadPlatformerDailyState, todayKey } from '../utils/daily';
+import { LEVELS } from '../levels/levelsData';
 
 interface MainMenuProps {
   lang: Language;
@@ -31,6 +37,7 @@ interface MainMenuProps {
   onOpenSettings: () => void;
   onToggleMute: () => void;
   onToggleLang: () => void;
+  onStartDaily: (levelId: number) => void;
   bgUrl?: string;
 }
 
@@ -52,10 +59,21 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   onOpenSettings,
   onToggleMute,
   onToggleLang,
+  onStartDaily,
   bgUrl,
 }) => {
   const trans = getTranslation(lang);
   const isRtl = lang === 'fa';
+  const install = useInstallPrompt();
+  const daily = React.useMemo(() => platformerDaily(LEVELS.length), []);
+  const dailyLevel = LEVELS.find((l) => l.id === daily.levelId) || LEVELS[0];
+  const dailyDone = loadPlatformerDailyState().rewardedDate === todayKey();
+  const dailyGoalText = (
+    daily.goalType === 'scrolls' ? trans.dailyGoalScrolls
+    : daily.goalType === 'kills' ? trans.dailyGoalKills
+    : daily.goalType === 'time' ? trans.dailyGoalTime
+    : trans.dailyGoalCoins
+  ).replace('{n}', S.d(daily.target, lang));
 
   // Deterministic pseudo-random particle layout (stable across re-renders)
   const particles = React.useMemo(
@@ -144,7 +162,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
       </div>
 
       {/* Center: glowing title + menu */}
-      <div className="relative z-10 flex flex-col items-center justify-center h-[calc(100%-8rem)] text-center px-4">
+      <div className="relative z-10 flex flex-col items-center justify-center h-[calc(100%-8rem)] overflow-y-auto text-center px-4 py-4">
         <div className="absolute top-2 w-40 h-40 rounded-full bg-rose-600/20 blur-[80px] pointer-events-none na-menu-glow" />
 
         <h1
@@ -190,6 +208,39 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           <MenuBtn icon={<BarChart3 className="w-4 h-4" />} label={trans.statsAndAchievements} onClick={() => { sounds.playCoin(); onOpenStats(); }} />
           <MenuBtn icon={<SettingsIcon className="w-4 h-4" />} label={trans.settings} onClick={() => { sounds.playCoin(); onOpenSettings(); }} />
         </div>
+
+        {/* Daily challenge (seeded level + goal, reward once per day) */}
+        <button
+          onClick={() => { sounds.playSlash(); onStartDaily(daily.levelId); }}
+          className="mt-3 w-full max-w-xs flex flex-col items-center gap-0.5 px-5 py-3 rounded-2xl border border-amber-500/60 bg-amber-950/50 hover:bg-amber-950/80 text-amber-200 transition-all active:scale-95"
+        >
+          <span className="flex items-center gap-2 font-bold text-sm">
+            <CalendarDays className="w-4 h-4" />{trans.dailyChallenge}
+            <span className="text-[11px] font-semibold text-amber-300/90">
+              {trans.levelShort} {S.d(daily.levelId, lang)} · {lang === 'fa' ? dailyLevel.titleFa : dailyLevel.titleEn}
+            </span>
+          </span>
+          <span className="text-[11px] text-amber-300/80">
+            {dailyGoalText} · {dailyDone ? trans.dailyDone : `${trans.dailyReward}: ${trans.rewardCoins.replace('{n}', S.d(daily.reward, lang))}`}
+          </span>
+        </button>
+
+        {/* PWA install (Chromium prompt, or honest iOS hint) */}
+        {install.canInstall && (
+          <button
+            onClick={() => { void install.install(); }}
+            className="mt-3 flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-950/80 border border-emerald-500/50 hover:bg-emerald-900/80 text-emerald-300 text-xs font-semibold transition-colors"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{trans.installApp}</span>
+          </button>
+        )}
+        {install.showIosHint && (
+          <p className="mt-3 flex items-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-950/70 border border-zinc-800/80 text-zinc-400 text-[11px] max-w-xs">
+            <Share className="w-3.5 h-3.5 shrink-0" />
+            <span>{trans.installIosHint}</span>
+          </p>
+        )}
 
         {/* Tertiary: level select */}
         <button

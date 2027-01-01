@@ -13,7 +13,7 @@ import {
 import { LEVELS } from './levels/levelsData';
 import { NinjaEngine } from './engine/NinjaEngine';
 import { sounds } from './audio/soundManager';
-import { music, MusicTrack } from './audio/music';
+import { music, trackForLevel } from './audio/music';
 import { MainMenu } from './components/MainMenu';
 import { ZeusMode } from './components/ZeusMode';
 import { LevelSelect } from './components/LevelSelect';
@@ -34,6 +34,15 @@ import {
   evaluateAchievements,
   AchievementCtx,
 } from './utils/achievements';
+import { GamepadPoller } from './utils/gamepad';
+import {
+  platformerDaily,
+  dailyGoalMet,
+  loadPlatformerDailyState,
+  savePlatformerDailyState,
+  todayKey,
+} from './utils/daily';
+import { RewardEvent } from './utils/zeusProgress';
 import {
   initAndroidBackButton,
   exitApp,
@@ -123,6 +132,10 @@ export default function App() {
   const [diamonds, setDiamonds] = useState<number>(stats.diamonds);
   const [scrolls, setScrolls] = useState<number>(0);
   const [bossHp, setBossHp] = useState<{ current: number; max: number } | undefined>(undefined);
+  const [combo, setCombo] = useState<{ count: number; multiplier: number; fading?: boolean }>({ count: 0, multiplier: 1 });
+  const comboTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  /** Set when the current run was entered via the daily challenge. */
+  const dailyRunRef = useRef<boolean>(false);
 
   // Victory summary stats
   const [victoryStats, setVictoryStats] = useState<{ time: number; scrolls: number; kills: number }>({
@@ -197,8 +210,8 @@ export default function App() {
 
   /** Evaluate achievements against current meta/stats; toast + persist unlocks. */
   const checkAchievements = useCallback(
-    (ctx: AchievementCtx = {}) => {
-      const unlockedIds = evaluateAchievements(metaRef.current, statsRef.current, ctx);
+    (ctx: AchievementCtx = {}, statsOverride?: PlayerStats) => {
+      const unlockedIds = evaluateAchievements(metaRef.current, statsOverride || statsRef.current, ctx);
       if (unlockedIds.length === 0) return;
       const trans = getTranslation(langRef.current);
       metaRef.current.achievements = [...metaRef.current.achievements, ...unlockedIds];
@@ -237,12 +250,11 @@ export default function App() {
       lastCoinsRef.current = stats.coins;
       lastScrollsRef.current = 0;
 
-      // Boss bar only for the level-3 Akumu fight (level 4 is a non-boss gauntlet)
-      if (level.id === 3) {
-        setBossHp({ current: 200, max: 200 });
-      } else {
-        setBossHp(undefined);
-      }
+      // Boss bar for ANY level containing a boss (L3 and L8); the engine
+      // also reports exact (difficulty-scaled) HP via onBossHpChange.
+      const boss = level.enemies.find((e) => e.type === 'boss_akumu');
+      setBossHp(boss ? { current: boss.hp, max: boss.maxHp } : undefined);
+      setCombo({ count: 0, multiplier: 1 });
 
       const initialCoins = stats.coins;
 
@@ -289,6 +301,25 @@ export default function App() {
           onBossHpChange: (hp, max) => {
             setBossHp({ current: hp, max });
           },
+          onCombo: (count, multiplier) => {
+            comboTimersRef.current.forEach(clearTimeout);
+            comboTimersRef.current = [];
+            if (count <= 0) {
+              setCombo({ count: 0, multiplier: 1 });
+              return;
+            }
+            setCombo({ count, multiplier });
+            if (count > (metaRef.current.bestCombo || 0)) {
+              metaRef.current.bestCombo = count;
+              checkAchievements();
+              flushMeta();
+            }
+            // Fade shortly before the engine's 2.5s combo window expires.
+            comboTimersRef.current.push(
+              setTimeout(() => setCombo((c) => ({ ...c, fading: true })), 2000),
+              setTimeout(() => setCombo({ count: 0, multiplier: 1 }), 2550),
+            );
+          },
           onCheckpoint: (spawn) => {
             checkpointsRef.current[level.id] = spawn;
           },
@@ -308,21 +339,48 @@ export default function App() {
           },
           onLevelComplete: (runSummary) => {
             setVictoryStats(runSummary);
-            setCoinsEarnedInRun(Math.max(0, engine.player ? stats.coins - initialCoins : 0));
+            const coinsEarned = Math.max(0, engine.player ? stats.coins - initialCoins : 0);
+            setCoinsEarnedInRun(coinsEarned);
 
-            // Record completed level and stars
+            // Daily challenge: seeded level+goal, coin reward once per day.
+            let dailyReward = 0;
+            if (dailyRunRef.current) {
+              const daily = platformerDaily(LEVELS.length);
+              if (daily.levelId === level.id) {
+                const met = dailyGoalMet(daily, { ...runSummary, coinsEarned });
+                const dState = loadPlatformerDailyState();
+                if (met && dState.rewardedDate !== todayKey()) {
+                  dailyReward = daily.reward;
+                  metaRef.current.dailyChallenges = (metaRef.current.dailyChallenges || 0) + 1;
+                  const trans = getTranslation(langRef.current);
+                  pushToast(trans.dailyChallenge, trans.rewardCoins.replace('{n}', String(dailyReward)));
+                  savePlatformerDailyState({ rewardedDate: todayKey(), lastDate: todayKey(), lastMet: true });
+                } else {
+                  savePlatformerDailyState({ ...dState, lastDate: todayKey(), lastMet: met });
+                }
+              }
+            }
+
+            // Record completed level and stars (snapshot so achievements
+            // evaluate against post-completion state, not stale React state)
             const stars = runSummary.scrolls >= 3 ? 3 : runSummary.scrolls >= 1 ? 2 : 1;
-            setStats((prev) => {
-              const completed = prev.levelsCompleted.includes(level.id)
-                ? prev.levelsCompleted
-                : [...prev.levelsCompleted, level.id];
-              const bestStars = Math.max(prev.levelStars[level.id] || 0, stars);
-              return {
-                ...prev,
-                levelsCompleted: completed,
-                levelStars: { ...prev.levelStars, [level.id]: bestStars },
-              };
-            });
+            const prev = statsRef.current;
+            const completed = prev.levelsCompleted.includes(level.id)
+              ? prev.levelsCompleted
+              : [...prev.levelsCompleted, level.id];
+            const nextStats: PlayerStats = {
+              ...prev,
+              coins: Math.max(prev.coins, stats.coins) + dailyReward,
+              diamonds: Math.max(prev.diamonds, stats.diamonds),
+              levelsCompleted: completed,
+              levelStars: {
+                ...prev.levelStars,
+                [level.id]: Math.max(prev.levelStars[level.id] || 0, stars),
+              },
+            };
+            stats.coins = nextStats.coins;
+            setStats(nextStats);
+            setCoins(nextStats.coins);
 
             // Best-time record + playtime bookkeeping
             const prevBest = metaRef.current.bestTimes[level.id];
@@ -330,7 +388,7 @@ export default function App() {
               metaRef.current.bestTimes[level.id] = runSummary.time;
             }
             flushMeta();
-            checkAchievements({ lastRunDeaths: deathsThisRunRef.current });
+            checkAchievements({ lastRunDeaths: deathsThisRunRef.current }, nextStats);
 
             setGameState('ROUND_SUMMARY');
           },
@@ -340,13 +398,14 @@ export default function App() {
         },
         undefined, // procedural themed backgrounds replace the old JPEG backdrop
         savedCheckpoint,
-        visualSettingsRef.current
+        visualSettingsRef.current,
+        { difficulty: settingsRef.current.difficulty }
       );
 
       engineRef.current = engine;
       engine.start();
     },
-    [stats, checkAchievements, flushMeta]
+    [stats, checkAchievements, flushMeta, pushToast]
   );
 
   // Resize / orientation listener (HiDPI aware, handled by engine)
@@ -439,7 +498,7 @@ export default function App() {
   useEffect(() => {
     if (gameState === 'PLAYING') {
       music.resume();
-      music.play(`level${currentLevelId}` as MusicTrack);
+      music.play(trackForLevel(currentLevelId));
     } else if (gameState === 'ROUND_SUMMARY') {
       music.play('victory', false); // one-shot sting
     } else if (gameState === 'GAME_OVER') {
@@ -572,8 +631,82 @@ export default function App() {
     };
   }, [gameState]);
 
+  // Gamepad: poll every frame; inert when no pad is connected.
+  // D-pad/stick move, A jump, X/B attack, Y shuriken, triggers/bumpers
+  // dash, Start pause/resume. (Zeus runner polls its own pad in ZeusGame.)
+  useEffect(() => {
+    const poller = new GamepadPoller();
+    let raf = 0;
+    let prevHeld = { left: false, right: false, down: false };
+    const loop = () => {
+      raf = requestAnimationFrame(loop);
+      const pad = poller.poll();
+      const state = gameStateRef.current;
+      if (!pad.connected) {
+        if (prevHeld.left || prevHeld.right || prevHeld.down) {
+          engineRef.current?.setInput('a', false);
+          engineRef.current?.setInput('d', false);
+          engineRef.current?.setInput('s', false);
+          prevHeld = { left: false, right: false, down: false };
+        }
+        return;
+      }
+      if (pad.pressed.pause) {
+        if (state === 'PLAYING') {
+          setGameState('PAUSED');
+          engineRef.current?.stop();
+          prevHeld = { left: false, right: false, down: false };
+          return;
+        }
+        if (state === 'PAUSED') {
+          setGameState('PLAYING');
+          engineRef.current?.start();
+          return;
+        }
+      }
+      if (state !== 'PLAYING' || !engineRef.current) return;
+      const eng = engineRef.current;
+      if (pad.left !== prevHeld.left) eng.setInput('a', pad.left);
+      if (pad.right !== prevHeld.right) eng.setInput('d', pad.right);
+      if (pad.down !== prevHeld.down) eng.setInput('s', pad.down);
+      prevHeld = { left: pad.left, right: pad.right, down: pad.down };
+      if (pad.pressed.jump || pad.pressed.up) eng.triggerJump();
+      if (pad.pressed.attack) eng.triggerSlash();
+      if (pad.pressed.shuriken) eng.triggerShuriken();
+      if (pad.pressed.dash) eng.triggerDash();
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  // Zeus mission/daily rewards -> shared coin wallet + achievements
+  const handleZeusRewards = useCallback(
+    (rewards: RewardEvent[]) => {
+      if (rewards.length === 0) return;
+      const total = rewards.reduce((sum, r) => sum + r.coins, 0);
+      metaRef.current.runnerMissions =
+        (metaRef.current.runnerMissions || 0) + rewards.filter((r) => r.kind === 'mission').length;
+      metaRef.current.dailyChallenges =
+        (metaRef.current.dailyChallenges || 0) + rewards.filter((r) => r.kind === 'daily').length;
+      const nextStats: PlayerStats = { ...statsRef.current, coins: statsRef.current.coins + total };
+      setStats(nextStats);
+      setCoins(nextStats.coins);
+      const trans = getTranslation(langRef.current);
+      for (const r of rewards) {
+        pushToast(
+          r.kind === 'daily' ? trans.zeusDaily : trans.zeusMissions,
+          trans.rewardCoins.replace('{n}', String(r.coins)),
+        );
+      }
+      flushMeta();
+      checkAchievements({}, nextStats);
+    },
+    [pushToast, flushMeta, checkAchievements]
+  );
+
   // Start Level
-  const startLevel = (lvlId: number) => {
+  const startLevel = (lvlId: number, isDaily = false) => {
+    dailyRunRef.current = isDaily;
     // Fresh entry into a level — clear any checkpoint from a previous attempt
     // (restartLevel deliberately does NOT clear it so respawn works).
     delete checkpointsRef.current[lvlId];
@@ -650,6 +783,7 @@ export default function App() {
           onOpenSettings={() => setShowSettings(true)}
           onToggleMute={toggleMute}
           onToggleLang={toggleLang}
+          onStartDaily={(lvlId) => startLevel(lvlId, true)}
           bgUrl={titleBg}
         />
       )}
@@ -661,6 +795,7 @@ export default function App() {
           isMuted={isMuted}
           onToggleMute={toggleMute}
           onExit={() => setGameState('TITLE_MENU')}
+          onRewards={handleZeusRewards}
         />
       )}
 
@@ -705,6 +840,7 @@ export default function App() {
             isMuted={isMuted}
             lang={lang}
             bossHp={bossHp}
+            combo={combo}
             onPause={() => {
               setGameState('PAUSED');
               engineRef.current?.stop();

@@ -19,6 +19,7 @@ interface HUDProps {
   isMuted: boolean;
   lang: Language;
   bossHp?: { current: number; max: number };
+  combo?: { count: number; multiplier: number; fading?: boolean };
   onPause: () => void;
   onRestart: () => void;
   onToggleMute: () => void;
@@ -40,6 +41,7 @@ export const HUD: React.FC<HUDProps> = ({
   isMuted,
   lang,
   bossHp,
+  combo,
   onPause,
   onRestart,
   onToggleMute,
@@ -173,7 +175,28 @@ export const HUD: React.FC<HUDProps> = ({
         </div>
       </div>
 
-      {/* Menacing Boss Health Bar (When in Boss Level) */}
+      {/* Combat combo (fades out via App clearing it after the window) */}
+      {combo && combo.count >= 2 && (
+        <div className="mt-3 flex justify-center pointer-events-none">
+          <div
+            key={combo.count}
+            style={{ opacity: combo.fading ? 0 : 1 }}
+            className={`px-4 py-1.5 rounded-full bg-zinc-950/80 border backdrop-blur font-black tracking-wider transition-opacity duration-500 ${
+              combo.count >= 10
+                ? 'border-amber-400/70 text-amber-300 animate-pulse shadow-[0_0_18px_rgba(245,158,11,0.45)]'
+                : 'border-orange-500/50 text-orange-300'
+            }`}
+          >
+            <span className="text-lg font-mono tabular-nums">×{combo.count}</span>
+            <span className="text-xs ms-1.5">{trans.combo}</span>
+            {combo.multiplier > 1 && (
+              <span className="text-xs ms-2 text-amber-400 font-mono">🪙×{combo.multiplier}</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Menacing Boss Health Bar (any boss level) */}
       {bossHp && bossHp.current > 0 && (
         <div className="mt-4 flex flex-col items-center max-w-lg mx-auto pointer-events-auto">
           <div className="flex items-center justify-between w-full text-xs font-bold text-rose-400 tracking-wider mb-1 px-1 drop-shadow">
